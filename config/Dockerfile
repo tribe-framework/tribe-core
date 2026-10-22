@@ -1,8 +1,8 @@
 # ══════════════════════════════════════════════════════════════════════════════
 # Tribe Core
-# Base: php:8.4-fpm (Debian bookworm)
+# Base: php:8.4.27-fpm-bookworm (pinned: fixes CVE-2026-109618 / CVE-2026-109619)
 # ══════════════════════════════════════════════════════════════════════════════
-FROM php:8.4-fpm
+FROM php:8.4.27-fpm-bookworm
 
 # ─── System dependencies ──────────────────────────────────────────────────────
 RUN apt-get update && apt-get install -y \
