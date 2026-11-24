@@ -1,19 +1,21 @@
 <?php
 namespace Tribe;
 
-use \JetBrains\PhpStorm\NoReturn;
 use \alsvanzelf\jsonapi\CollectionDocument;
 use \alsvanzelf\jsonapi\ResourceDocument;
-use \alsvanzelf\jsonapi\MetaDocument;
+use \JetBrains\PhpStorm\NoReturn;
 
-class API {
+class API
+{
     private $response;
     private $request;
     public $requestBody;
     private $allowed_read_access_api_keys = [];
     private $allowed_full_access_api_keys = [];
-    private $api_objects = [];
-    private $thisRequestHasApiAccess = false;
+    private $api_objects                  = [];
+    private $thisRequestHasApiAccess      = false;
+    private $accessLevel                  = 'none';
+    private $anonymousPublicFormPost      = false;
     private $url_parts;
     private $type;
     private $id;
@@ -30,18 +32,18 @@ class API {
     {
         $this->requestBody = \json_decode(\file_get_contents('php://input'), 1) ?? [];
 
-        $this->config = new \Tribe\Config;
-        $this->core = new \Tribe\Core;
-        $this->sql = new \Tribe\MySQL;
+        $this->config    = new \Tribe\Config;
+        $this->core      = new \Tribe\Core;
+        $this->sql       = new \Tribe\MySQL;
         $this->typesense = new \Tribe\Typesense;
 
         $this->url_parts = explode('/', parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH));
-        $this->type = (string) ($this->url_parts[2] ?? '');
+        $this->type      = (string) ($this->url_parts[2] ?? '');
 
         $url_segment = $this->url_parts[3] ?? null;
 
-        if ($url_segment && !is_numeric($url_segment)) {
-            $this->id = (int) $this->core->getAttribute(array('type'=>$this->type, 'slug'=>$url_segment), 'id');
+        if ($url_segment && ! is_numeric($url_segment)) {
+            $this->id = (int) $this->core->getAttribute(['type' => $this->type, 'slug' => $url_segment], 'id');
         } else {
             $this->id = (int) ($url_segment ?? 0);
         }
@@ -53,15 +55,26 @@ class API {
         $this->handleCors();
     }
 
-    /**
-     * Handle CORS headers for API requests
-     */
-    private function handleCors() {
-        $origin = $_SERVER['HTTP_ORIGIN'] ?? $_SERVER['HTTP_HOST'] ?? '*';
-        $request_method = $_SERVER['REQUEST_METHOD'];
+    private function applyCorsHeaders(): void
+    {
+        $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
 
-        header("Access-Control-Allow-Origin: $origin");
-        header("Access-Control-Allow-Credentials: true");
+        if ($origin !== '' && \Tribe\Auth::isTrustedOrigin($origin)) {
+            header('Access-Control-Allow-Origin: ' . \Tribe\Auth::origin($origin));
+            header('Access-Control-Allow-Credentials: true');
+        } else {
+            header('Access-Control-Allow-Origin: *');
+            header_remove('Access-Control-Allow-Credentials');
+        }
+
+        header('Vary: Origin', false);
+    }
+
+    private function handleCors()
+    {
+        $request_method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+
+        $this->applyCorsHeaders();
         header("Access-Control-Max-Age: 86400");
         header("Access-Control-Allow-Headers: Content-Type, Authorization, X-API-KEY, X-Requested-With, Accept, Origin");
         header("Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, OPTIONS");
@@ -80,19 +93,23 @@ class API {
     private function loadApiKeys()
     {
         $this->allowed_read_access_api_keys = $this->allowed_full_access_api_keys = [];
-        $this->api_objects = [];
-        $api_ids = $this->core->getIDs(array('type'=>'apikey_record'), "0, 25", 'id', 'DESC', false);
+        $this->api_objects                  = [];
+        $api_ids                            = $this->core->getIDs(['type' => 'apikey_record'], "", 'id', 'DESC', false);
 
-        if (!$api_ids) {
+        if (! $api_ids) {
             return;
         }
 
-        $api_objects = $this->core->getObjects($api_ids);
+        $api_objects = $this->core->getObjects($api_ids) ?: [];
 
         foreach ($api_objects as $api_object) {
+            if (empty($api_object['apikey'])) {
+                continue;
+            }
+
             $this->api_objects[$api_object['apikey']] = $api_object;
 
-            $is_privacy_valid = in_array($api_object['content_privacy'], ['public', 'private'], true);
+            $is_privacy_valid = in_array($api_object['content_privacy'] ?? '', ['public', 'private'], true);
 
             if ($is_privacy_valid) {
                 if (empty($api_object['readonly'])) {
@@ -104,118 +121,218 @@ class API {
         }
     }
 
-    /**
-     * Public accessor for API key validation
-     */
     public function validateApiKeyPublic(): bool
     {
         return $this->validateApiKey();
     }
 
-    /**
-     * Validates API key authentication and handles exceptions
-     */
-    private function validateApiKey()
+    public function hasFullAccess(): bool
     {
-        global $_ENV;
+        $this->accessLevel             = $this->resolveAccessLevel();
+        $this->thisRequestHasApiAccess = $this->accessLevel !== 'none';
+        return $this->accessLevel === 'full';
+    }
 
-        $request_api_key = null;
-        $auth_header = $_SERVER['HTTP_AUTHORIZATION'] ?? null;
-        if ($auth_header && strpos($auth_header, 'Bearer ') === 0) {
-            $request_api_key = str_replace('Bearer', '', $auth_header);
-            $request_api_key = trim($request_api_key);
-        }
-
-        $request_domain = parse_url((isset($_SERVER['HTTP_REFERER']) ? $_SERVER['HTTP_REFERER'] : ''), PHP_URL_HOST);
-        if (empty($request_domain)) {
-            $request_domain = $_SERVER['HTTP_HOST'] ?? '';
-        }
-
-        $instance_slug = (explode('.', $request_domain)[0]) ?? '';
-
-        $is_tribe_domain = false;
-        if (!empty($request_domain)) {
-            $tribe_domains = [
-                $_ENV['BARE_URL']
-            ];
-
-            foreach ($tribe_domains as $domain) {
-                if (strpos($request_domain, $domain) !== false) {
-                    $is_tribe_domain = true;
-                    break;
-                }
+    private function requestHost(): string
+    {
+        foreach (['HTTP_ORIGIN', 'HTTP_REFERER'] as $header) {
+            $host = parse_url((string) ($_SERVER[$header] ?? ''), PHP_URL_HOST);
+            if (! empty($host)) {
+                return strtolower($host);
             }
         }
 
-        $is_localhost = in_array($request_domain, ['localhost', '127.0.0.1']) ||
-                        strpos($request_domain, 'localhost:') === 0 ||
-                        strpos($request_domain, '127.0.0.1:') === 0;
+        return '';
+    }
 
-        $request_method = strtoupper($_SERVER['REQUEST_METHOD']);
-
-        $typesJSON = $this->config->getTypes();
-        $block_read_access_without_apikey = isset($typesJSON['block_read_access_without_apikey']) && $typesJSON['block_read_access_without_apikey'];
-
-        $allow_all = filter_var($_ENV['ALLOW_ALL_CONNECTIONS_DANGEROUSLY'] ?? false, FILTER_VALIDATE_BOOLEAN);
-        if ($allow_all) {
-            return true;
+    private function hostMatchesWhitelist(string $host, string $whitelist): bool
+    {
+        if ($host === '') {
+            return false;
         }
 
-        if ($is_tribe_domain) {
-            return true;
-        }
+        foreach (array_map('trim', explode("\n", $whitelist)) as $pattern) {
+            if ($pattern === '') {
+                continue;
+            }
 
-        if ($request_api_key && isset($this->api_objects[$request_api_key])) {
-            $api_object = $this->api_objects[$request_api_key];
-
-            if (isset($api_object['devmode']) && $api_object['devmode'] === true && $is_localhost) {
+            if (strpos($pattern, '*') !== false) {
+                $regex = '/^' . str_replace('\\*', '.*', preg_quote($pattern, '/')) . '$/i';
+                if (preg_match($regex, $host)) {
+                    return true;
+                }
+            } else if (strtolower($pattern) === $host) {
                 return true;
             }
-
-            if (!empty($api_object['whitelisted_domains'])) {
-                $whitelisted_domains = array_map('trim', explode("\n", $api_object['whitelisted_domains']));
-
-                foreach ($whitelisted_domains as $domain_pattern) {
-                    if (strpos($domain_pattern, '*') !== false) {
-                        $pattern = '/^' . str_replace('*', '.*', preg_quote($domain_pattern, '/')) . '$/i';
-                        if (preg_match($pattern, $request_domain)) {
-                            if ($request_method === 'GET') {
-                                return true;
-                            } else if (in_array($request_method, ['POST', 'PUT', 'PATCH', 'DELETE'])) {
-                                return in_array($request_api_key, $this->allowed_full_access_api_keys);
-                            }
-                        }
-                    } else if (strtolower($domain_pattern) === strtolower($request_domain)) {
-                        if ($request_method === 'GET') {
-                            return true;
-                        } else if (in_array($request_method, ['POST', 'PUT', 'PATCH', 'DELETE'])) {
-                            return in_array($request_api_key, $this->allowed_full_access_api_keys);
-                        }
-                    }
-                }
-            }
-        }
-
-        $is_allowed = in_array($request_api_key, $this->allowed_read_access_api_keys);
-
-        if (!$is_allowed) {
-            $this->thisRequestHasApiAccess = false;
-            $_GET['show_public_objects_only'] = true;
-        } else {
-            $this->thisRequestHasApiAccess = true;
-        }
-
-        if (!isset($request_method) || $request_method == 'GET' || $request_method == '') {
-            if ($block_read_access_without_apikey || $this->type == 'webapp' || $this->type == 'apikey_record') {
-                return $is_allowed;
-            } else {
-                return true;
-            }
-        } else if (in_array($request_method, ['POST', 'PUT', 'PATCH', 'DELETE'])) {
-            return in_array($request_api_key, $this->allowed_full_access_api_keys);
         }
 
         return false;
+    }
+
+    private function resolveAccessLevel(): string
+    {
+        if (filter_var($_ENV['ALLOW_ALL_CONNECTIONS_DANGEROUSLY'] ?? getenv('ALLOW_ALL_CONNECTIONS_DANGEROUSLY') ?: false, FILTER_VALIDATE_BOOLEAN)) {
+            return 'full';
+        }
+
+        $session_key = \Tribe\Auth::sessionApiKey();
+        if ($session_key !== null && in_array($session_key, $this->allowed_full_access_api_keys, true)) {
+            return 'full';
+        }
+
+        $request_api_key = null;
+        $auth_header     = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
+        if (stripos($auth_header, 'Bearer ') === 0) {
+            $request_api_key = trim(substr($auth_header, 7));
+        }
+
+        if (! $request_api_key || ! isset($this->api_objects[$request_api_key])) {
+            return 'none';
+        }
+
+        if (in_array($request_api_key, $this->allowed_full_access_api_keys, true)) {
+            $level = 'full';
+        } else if (in_array($request_api_key, $this->allowed_read_access_api_keys, true)) {
+            $level = 'read';
+        } else {
+            return 'none';
+        }
+
+        $api_object   = $this->api_objects[$request_api_key];
+        $request_host = $this->requestHost();
+        $is_localhost = in_array($request_host, ['localhost', '127.0.0.1', '[::1]', '::1'], true);
+
+        if (filter_var($api_object['devmode'] ?? false, FILTER_VALIDATE_BOOLEAN) && $is_localhost) {
+            return $level;
+        }
+
+        if (! empty($api_object['whitelisted_domains'])) {
+            return $this->hostMatchesWhitelist($request_host, (string) $api_object['whitelisted_domains']) ? $level : 'none';
+        }
+
+        return $level;
+    }
+
+    private function livePublicFormTypes(): array
+    {
+        $types = $this->config->getTypes();
+        $live  = [];
+
+        foreach ($types as $slug => $definition) {
+            if (is_array($definition) && filter_var($definition['public_form']['is_live'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+                $live[] = $slug;
+            }
+        }
+
+        return $live;
+    }
+
+    private function isLivePublicFormType(string $type): bool
+    {
+        if (in_array($type, ['webapp', 'user', 'apikey_record', 'blueprint_record'], true)) {
+            return false;
+        }
+
+        return in_array($type, $this->livePublicFormTypes(), true);
+    }
+
+    private function validateApiKey()
+    {
+        $this->accessLevel             = $this->resolveAccessLevel();
+        $this->thisRequestHasApiAccess = $this->accessLevel !== 'none';
+        $this->anonymousPublicFormPost = false;
+
+        if (! $this->thisRequestHasApiAccess) {
+            $_GET['show_public_objects_only'] = true;
+        }
+
+        if (isset($_GET['sql']) && $this->accessLevel !== 'full') {
+            return false;
+        }
+
+        $request_method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+
+        if ($request_method === 'GET' || $request_method === '') {
+            if ($this->type === 'apikey_record') {
+                return $this->accessLevel === 'full';
+            }
+
+            if ($this->type === 'webapp') {
+                return true;
+            }
+
+            $typesJSON = $this->config->getTypes();
+            if (! empty($typesJSON['block_read_access_without_apikey'])) {
+                return $this->thisRequestHasApiAccess;
+            }
+
+            return true;
+        }
+
+        if (in_array($request_method, ['POST', 'PUT', 'PATCH', 'DELETE'], true)) {
+            if ($this->accessLevel === 'full') {
+                return true;
+            }
+
+            if ($request_method === 'POST' && $this->accessLevel === 'none' && $this->isLivePublicFormType($this->type)) {
+                $this->anonymousPublicFormPost = true;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function isReadOnlySelect($query): bool
+    {
+        if (! is_string($query)) {
+            return false;
+        }
+
+        $query = rtrim(trim($query), "; \t\n\r");
+        if ($query === '') {
+            return false;
+        }
+
+        $stripped = preg_replace(
+            "/'(?:[^'\\\\]|\\\\.|'')*'|\"(?:[^\"\\\\]|\\\\.|\"\")*\"|`[^`]*`/s",
+            "0",
+            $query
+        );
+
+        if ($stripped === null || preg_match('/[\'"`]/', $stripped)) {
+            return false;
+        }
+
+        if (preg_match('/--|#|\/\*|;/', $stripped)) {
+            return false;
+        }
+
+        if (! preg_match('/^\s*SELECT\b/i', $stripped)) {
+            return false;
+        }
+
+        return ! preg_match('/\b(INTO|FOR\s+UPDATE|FOR\s+SHARE|LOCK\s+IN\s+SHARE\s+MODE|SLEEP|BENCHMARK|GET_LOCK|RELEASE_LOCK|LOAD_FILE)\b/i', $stripped);
+    }
+
+    private function runReadOnlySelect(string $query)
+    {
+        $this->sql->executeSQL('START TRANSACTION READ ONLY');
+
+        try {
+            return $this->sql->executeSQL($query);
+        } finally {
+            $this->sql->executeSQL('ROLLBACK');
+        }
+    }
+
+    private function sendError(int $status, string $title, string $detail)
+    {
+        $this->json(['errors' => [[
+            'status' => (string) $status,
+            'title'  => $title,
+            'detail' => $detail,
+        ]]])->send($status);
     }
 
     /**
@@ -241,15 +358,15 @@ class API {
                     $related_objects = [];
 
                     if (is_array($value)) {
-                        if (!empty($value) && is_numeric($value[0] ?? '')) {
+                        if (! empty($value) && is_numeric($value[0] ?? '')) {
                             $related_objects = $this->core->getObjects(implode(',', $value));
                         } else {
                             $query_params = [];
                             foreach ($value as $slug) {
-                                if (!empty($slug)) {
+                                if (! empty($slug)) {
                                     $query_params[] = [
                                         'type' => $module_type,
-                                        'slug' => $slug
+                                        'slug' => $slug,
                                     ];
                                 }
                             }
@@ -263,7 +380,7 @@ class API {
                         } else {
                             $obj = $this->core->getObject([
                                 'type' => $module_type,
-                                'slug' => $value
+                                'slug' => $value,
                             ]);
                             if ($obj) {
                                 $related_objects = [$obj];
@@ -276,12 +393,12 @@ class API {
                         }
                     }
 
-                    if (!empty($related_objects)) {
+                    if (! empty($related_objects)) {
                         $relationships = [];
                         $processed_ids = [];
 
-                        foreach($related_objects as $related_object) {
-                            if (empty($related_object) || !isset($related_object['id'])) {
+                        foreach ($related_objects as $related_object) {
+                            if (empty($related_object) || ! isset($related_object['id'])) {
                                 continue;
                             }
 
@@ -299,7 +416,7 @@ class API {
                             $relationships[] = $ojt;
                         }
 
-                        if (!empty($relationships)) {
+                        if (! empty($relationships)) {
                             $document->addRelationship($module_key, $relationships);
                         }
                     }
@@ -323,18 +440,18 @@ class API {
                         }
 
                         if (is_numeric($item)) {
-                            $related_id = (int)$item;
+                            $related_id = (int) $item;
 
                             if (isset($processed_ids[$related_id]) ||
                                 $related_id == $object['id'] ||
-                                !isset($id_rojt[$related_id])) {
+                                ! isset($id_rojt[$related_id])) {
                                 continue;
                             }
 
                             $processed_ids[$related_id] = true;
 
                             $related_object = $id_rojt[$related_id];
-                            $ojt = new ResourceDocument($module_type, $related_id);
+                            $ojt            = new ResourceDocument($module_type, $related_id);
                             $ojt->add('modules', $related_object);
                             $ojt->add('slug', $related_object['slug'] ?? '');
                             $relationships[] = $ojt;
@@ -342,9 +459,9 @@ class API {
                             $related_id = $rojt[$module_type][$item];
 
                             if (isset($processed_ids[$related_id]) ||
-                                !$related_id ||
+                                ! $related_id ||
                                 $related_id == $object['id'] ||
-                                !isset($related_objects_core[$related_id])) {
+                                ! isset($related_objects_core[$related_id])) {
                                 continue;
                             }
 
@@ -357,7 +474,7 @@ class API {
                         }
                     }
 
-                    if (!empty($relationships)) {
+                    if (! empty($relationships)) {
                         $document->addRelationship($module_key, $relationships);
                     }
                 }
@@ -367,16 +484,17 @@ class API {
         return $document;
     }
 
-    public function jsonAPI($version = '1.1') {
-        if (!$this->validateApiKey()) {
+    public function jsonAPI($version = '1.1')
+    {
+        if (! $this->validateApiKey()) {
             $error = [
                 'errors' => [
-                    array(
+                    [
                         'status' => '403',
-                        'title' => 'Forbidden',
-                        'detail' => 'You do not have permission to access this resource. If your request is using an API key in production mode, make sure it is from a whitelisted domain. Use Junction to generate API keys and whitelist your domains.'
-                    )
-                ]
+                        'title'  => 'Forbidden',
+                        'detail' => 'You do not have permission to access this resource. If your request is using an API key in production mode, make sure it is from a whitelisted domain. Use Junction to generate API keys and whitelist your domains.',
+                    ],
+                ],
             ];
             $this->json($error)->send(403);
         }
@@ -395,23 +513,23 @@ class API {
         $linked_modules = $this->config->getTypeLinkedModules($this->type);
 
         if ($this->method('DELETE')) {
-            if (!$this->id) {
+            $existingObject = $this->id ? $this->core->getObject($this->id) : null;
+
+            if (! $existingObject || ($existingObject['type'] ?? null) !== $this->type) {
                 $this->send(404);
             }
 
             $deleteType = $this->type;
 
             if ($this->core->deleteObject($this->id)) {
-                try { $this->typesense->delete($deleteType, $this->id); } catch (\Throwable $e) { error_log('[Typesense] delete error: ' . $e->getMessage()); }
+                try { $this->typesense->delete($deleteType, $this->id);} catch (\Throwable $e) {error_log('[Typesense] delete error: ' . $e->getMessage());}
                 $document = new ResourceDocument();
                 $document->sendResponse();
                 die();
-            }
-            else {
+            } else {
                 $this->send(404);
             }
-        }
-        elseif ($this->method('PATCH')) {
+        } elseif ($this->method('PATCH')) {
             $object = $this->requestBody;
 
             if ($this->type == 'webapp') {
@@ -421,11 +539,25 @@ class API {
 
             } else {
 
-                $existingObject = $this->core->getObject($object['data']['id']);
+                $body_id   = (int) ($object['data']['id'] ?? 0);
+                $target_id = $this->id ?: $body_id;
+
+                if (! $target_id || ($this->id && $body_id && $body_id !== $this->id)) {
+                    $this->sendError(409, 'Conflict', 'The id in the request body does not match the id in the URL.');
+                }
+
+                $existingObject = $this->core->getObject($target_id);
+
+                if (! $existingObject || ($existingObject['type'] ?? null) !== $this->type) {
+                    $this->send(404);
+                }
+
                 $oldUrl = $existingObject['url'] ?? null;
 
-                $object = array_merge($existingObject, $object['data'], $object['data']['attributes']['modules']);
+                $object = array_merge($existingObject, $object['data'] ?? [], $object['data']['attributes']['modules'] ?? []);
                 unset($object['attributes']);
+                $object['id']   = $existingObject['id'];
+                $object['type'] = $existingObject['type'];
 
                 $object = $this->core->getObject($this->core->pushObject($object));
 
@@ -435,7 +567,7 @@ class API {
                     $object = $this->transcribeIfFileRecord($object);
                 }
 
-                try { $this->typesense->upsert($object); } catch (\Throwable $e) { error_log('[Typesense] upsert error: ' . $e->getMessage()); }
+                try { $this->typesense->upsert($object);} catch (\Throwable $e) {error_log('[Typesense] upsert error: ' . $e->getMessage());}
 
                 $document = new ResourceDocument($this->type, $object['id']);
                 $document->add('modules', $object);
@@ -447,8 +579,7 @@ class API {
 
                 $document->sendResponse();
             }
-        }
-        elseif ($this->method('POST')) {
+        } elseif ($this->method('POST')) {
             $object = $this->requestBody;
 
             if ($this->type == 'webapp') {
@@ -458,18 +589,25 @@ class API {
 
             } else {
 
-                $object = array_merge($object['data'], $object['data']['attributes']['modules']);
-                unset($object['attributes']);
+                $object = array_merge($object['data'] ?? [], $object['data']['attributes']['modules'] ?? []);
+                unset($object['attributes'], $object['id']);
+                $object['type'] = $this->type;
 
-                if ($object['type'] == 'user')
+                if ($this->anonymousPublicFormPost) {
+                    unset($object['user_id'], $object['role_slug'], $object['password_md5'], $object['created_on'], $object['updated_on'], $object['slug_update']);
+                    $object['content_privacy'] = 'private';
+                }
+
+                if ($object['type'] == 'user') {
                     $object['user_id'] = $this->core->getUniqueUserID();
+                }
 
                 $object = $this->core->getObject($this->core->pushObject($object));
 
                 // Transcribe file_record objects on creation
                 $object = $this->transcribeIfFileRecord($object);
 
-                try { $this->typesense->upsert($object); } catch (\Throwable $e) { error_log('[Typesense] upsert error: ' . $e->getMessage()); }
+                try { $this->typesense->upsert($object);} catch (\Throwable $e) {error_log('[Typesense] upsert error: ' . $e->getMessage());}
 
                 $document = new ResourceDocument($this->type, $object['id']);
                 $document->add('modules', $object);
@@ -481,23 +619,21 @@ class API {
 
                 $document->sendResponse();
             }
-        }
-        elseif ($this->method('GET')) {
+        } elseif ($this->method('GET')) {
             if ($this->type == 'webapp') {
                 $this->getTypesObject();
-            }
-            else if (($this->type ?? false) && !($this->id ?? false)) {
+            } else if (($this->type ?? false) && ! ($this->id ?? false)) {
                 //PAGINATION
-                $limit = "0, 25";
+                $limit       = "0, 25";
                 $limitParam  = filter_var($_GET['page']['limit'] ?? null, FILTER_VALIDATE_INT, ['options' => ['default' => 25]]);
                 $offsetParam = filter_var($_GET['page']['offset'] ?? null, FILTER_VALIDATE_INT, ['options' => ['default' => 0]]);
 
                 if ($limitParam != '-1') {
-                    if (!$offsetParam) {
+                    if (! $offsetParam) {
                         $offsetParam = 0;
                     }
 
-                    if (!$limitParam) {
+                    if (! $limitParam) {
                         $limitParam = 25;
                     }
 
@@ -515,51 +651,52 @@ class API {
                     if ($_GET['sort'] == '(random)') {
                         $sort_field = '(random)';
                         $sort_order = 'DESC';
-                    }
-                    else {
-                        $sort_arr = array_map('trim', explode(',', $_GET['sort']));
-                        $sort_field = $sort_order = array();
+                    } else {
+                        $sort_arr   = array_map('trim', explode(',', $_GET['sort']));
+                        $sort_field = $sort_order = [];
 
                         foreach ($sort_arr as $val) {
                             if (substr($val, 0, 1) == '-') {
                                 $sort_field[] = substr($val, 1, strlen($val));
                                 $sort_order[] = 'DESC';
-                            }
-                            else {
+                            } else {
                                 $sort_field[] = $val;
                                 $sort_order[] = 'ASC';
                             }
                         }
                     }
-                }
-                else {
+                } else {
                     $sort_field = 'id';
                     $sort_order = 'DESC';
                 }
 
                 //getting IDs
-                if ($_GET['sql']) {
-                    $this->ids = $this->sql->executeSQL($_GET['sql']);
+                $sql_query = $_GET['sql'] ?? null;
+
+                if ($sql_query !== null && ! $this->isReadOnlySelect($sql_query)) {
+                    $this->sendError(400, 'Bad Request', 'The sql parameter accepts a single read-only SELECT statement.');
                 }
-                else {
+
+                if ($sql_query !== null) {
+                    $this->ids = $this->runReadOnlySelect($sql_query);
+                } else {
                     $this->ids = $this->core->getIDs(
                         $search_array = array_merge(
                             ($_GET['filter'] ?? []),
                             ($_GET['modules'] ?? []),
-                            array('type'=>$this->type)
+                            ['type' => $this->type]
                         ),
                         $limit,
                         $sort_field,
                         $sort_order,
-                        $show_public_objects_only = (($_GET['show_public_objects_only'] === 'false' || $_GET['show_public_objects_only'] === false) ? boolval(false) : boolval(true)),
+                        $show_public_objects_only = ((($_GET['show_public_objects_only'] ?? null) === 'false' || ($_GET['show_public_objects_only'] ?? null) === false) ? boolval(false) : boolval(true)),
                         $ignore_ids = ($_GET['ignore_ids'] ?? []),
                         $show_partial_search_results = (($_GET['filter'] ?? false) ? boolval(true) : boolval(false)),
                         false, 'LIKE', 'OR', 'AND', ($_GET['range'] ?? [])
                     );
                 }
 
-                if ($this->ids)
-                {
+                if ($this->ids) {
                     $objectr = $this->core->getObjects($this->ids);
                     $objects = [];
 
@@ -567,10 +704,10 @@ class API {
                         $objects[] = $objectr[$this->idr['id']];
                     }
 
-                    $i = 0;
+                    $i                    = 0;
                     $related_objects_meta = [];
                     $related_objects_core = [];
-                    $rojt = [];
+                    $rojt                 = [];
                     foreach ($objects as $object) {
                         $documents[$i] = new ResourceDocument($this->type, $object['id']);
                         $documents[$i]->add('modules', $object);
@@ -589,15 +726,15 @@ class API {
                                         foreach ($value as $item) {
                                             if (is_numeric($item)) {
                                                 $related_objects_meta[] = [
-                                                    'id' => (int)$item,
+                                                    'id'     => (int) $item,
                                                     'module' => $module_key,
-                                                    'type' => $module_type
+                                                    'type'   => $module_type,
                                                 ];
                                             } else {
                                                 $related_objects_meta[] = [
-                                                    'type' => $module_type,
+                                                    'type'   => $module_type,
                                                     'module' => $module_key,
-                                                    'slug' => $item,
+                                                    'slug'   => $item,
                                                 ];
                                             }
                                         }
@@ -606,30 +743,30 @@ class API {
                                         foreach ($items as $item) {
                                             if (is_numeric($item)) {
                                                 $related_objects_meta[] = [
-                                                    'id' => (int)$item,
+                                                    'id'     => (int) $item,
                                                     'module' => $module_key,
-                                                    'type' => $module_type
+                                                    'type'   => $module_type,
                                                 ];
                                             } else {
                                                 $related_objects_meta[] = [
-                                                    'type' => $module_type,
+                                                    'type'   => $module_type,
                                                     'module' => $module_key,
-                                                    'slug' => $item,
+                                                    'slug'   => $item,
                                                 ];
                                             }
                                         }
                                     } else {
                                         if (is_numeric($value)) {
                                             $related_objects_meta[] = [
-                                                'id' => (int)$value,
+                                                'id'     => (int) $value,
                                                 'module' => $module_key,
-                                                'type' => $module_type
+                                                'type'   => $module_type,
                                             ];
                                         } else {
                                             $related_objects_meta[] = [
-                                                'type' => $module_type,
+                                                'type'   => $module_type,
                                                 'module' => $module_key,
-                                                'slug' => $value,
+                                                'slug'   => $value,
                                             ];
                                         }
                                     }
@@ -640,10 +777,10 @@ class API {
                         $i++;
                     }
 
-                    if ($linked_modules != [] && !empty($related_objects_meta)) {
+                    if ($linked_modules != [] && ! empty($related_objects_meta)) {
                         $related_objects_core = $this->core->getObjects($related_objects_meta);
 
-                        $rojt = [];
+                        $rojt    = [];
                         $id_rojt = [];
 
                         foreach ($related_objects_core as $related_object) {
@@ -669,39 +806,36 @@ class API {
 
                     $document = CollectionDocument::fromResources(...$documents);
 
-                    $totalObjectsCount= $this->core->getIDsTotalCount(
+                    $totalObjectsCount = $this->core->getIDsTotalCount(
                         $search_array = array_merge(
                             ($_GET['filter'] ?? []),
                             ($_GET['modules'] ?? []),
-                            array('type'=>$this->type)
+                            ['type' => $this->type]
                         ),
                         $limit,
                         $sort_field,
                         $sort_order,
-                        $show_public_objects_only = (($_GET['show_public_objects_only'] === 'false' || $_GET['show_public_objects_only'] === false) ? boolval(false) : boolval(true)),
+                        $show_public_objects_only = ((($_GET['show_public_objects_only'] ?? null) === 'false' || ($_GET['show_public_objects_only'] ?? null) === false) ? boolval(false) : boolval(true)),
                         $ignore_ids = ($_GET['ignore_ids'] ?? []),
                         $show_partial_search_results = (($_GET['filter'] ?? false) ? boolval(true) : boolval(false)),
                         false, 'LIKE', 'OR', 'AND', ($_GET['range'] ?? [])
                     );
 
-                    if ($_GET['sql']) {
-                        $ids = $this->sql->executeSQL(explode('LIMIT', $_GET['sql'])[0]);
-                        $document->addMeta('total_objects', count($ids));
-                    }
-                    else
+                    if ($sql_query !== null) {
+                        $count_query = preg_split('/\bLIMIT\b/i', $sql_query)[0];
+                        $ids         = $this->isReadOnlySelect($count_query) ? $this->runReadOnlySelect($count_query) : [];
+                        $document->addMeta('total_objects', is_array($ids) ? count($ids) : 0);
+                    } else {
                         $document->addMeta('total_objects', $totalObjectsCount);
+                    }
 
                     $document->sendResponse();
-                }
-
-                else {
-                    $documents = array();
-                    $document = CollectionDocument::fromResources(...$documents);
+                } else {
+                    $documents = [];
+                    $document  = CollectionDocument::fromResources(...$documents);
                     $document->sendResponse();
                 }
-            }
-
-            else if (($this->type ?? false) && ($this->id ?? false)) {
+            } else if (($this->type ?? false) && ($this->id ?? false)) {
 
                 if ($object = $this->core->getObject($this->id)) {
                     $document = new ResourceDocument($this->type, $object['id']);
@@ -720,9 +854,9 @@ class API {
                         $error = [
                             'errors' => [[
                                 'status' => '403',
-                                'title' => 'Forbidden',
-                                'detail' => 'You do not have permission to access this resource. If your request is using an API key in production mode, make sure it is from a whitelisted domain. Use Junction to generate API keys and whitelist your domains.'
-                            ]]
+                                'title'  => 'Forbidden',
+                                'detail' => 'You do not have permission to access this resource. If your request is using an API key in production mode, make sure it is from a whitelisted domain. Use Junction to generate API keys and whitelist your domains.',
+                            ]],
                         ];
                         $this->json($error)->send(403);
                         die();
@@ -731,9 +865,7 @@ class API {
                     $this->send(404);
                     die();
                 }
-            }
-
-            else {
+            } else {
                 $this->send(404);
                 die();
             }
@@ -745,54 +877,54 @@ class API {
      */
     private function handleSearchEndpoint()
     {
-        if (!$this->method('GET')) {
+        if (! $this->method('GET')) {
             $error = [
                 'errors' => [[
                     'status' => '405',
-                    'title' => 'Method Not Allowed',
-                    'detail' => 'Search endpoint only supports GET method'
-                ]]
+                    'title'  => 'Method Not Allowed',
+                    'detail' => 'Search endpoint only supports GET method',
+                ]],
             ];
             $this->json($error)->send(405);
         }
 
-        $query = $_GET['q'] ?? '';
-        $type = $_GET['type'] ?? null;
-        $page = filter_var($_GET['page'] ?? 1, FILTER_VALIDATE_INT, ['options' => ['default' => 1, 'min_range' => 1]]);
+        $query    = $_GET['q'] ?? '';
+        $type     = $_GET['type'] ?? null;
+        $page     = filter_var($_GET['page'] ?? 1, FILTER_VALIDATE_INT, ['options' => ['default' => 1, 'min_range' => 1]]);
         $per_page = filter_var($_GET['per_page'] ?? 25, FILTER_VALIDATE_INT, ['options' => ['default' => 25, 'min_range' => 1, 'max_range' => 100]]);
-        $sort_by = $_GET['sort_by'] ?? null;
+        $sort_by  = $_GET['sort_by'] ?? null;
         $facet_by = $_GET['facet_by'] ?? null;
 
         if (empty(trim($query))) {
             $error = [
                 'errors' => [[
                     'status' => '400',
-                    'title' => 'Bad Request',
-                    'detail' => 'Search query parameter "q" is required and cannot be empty'
-                ]]
+                    'title'  => 'Bad Request',
+                    'detail' => 'Search query parameter "q" is required and cannot be empty',
+                ]],
             ];
             $this->json($error)->send(400);
         }
 
         if ($type) {
             $types = $this->config->getTypes();
-            if (!isset($types[$type])) {
+            if (! isset($types[$type])) {
                 $error = [
                     'errors' => [[
                         'status' => '400',
-                        'title' => 'Bad Request',
-                        'detail' => "Invalid type '{$type}'. Available types: " . implode(', ', array_keys($types))
-                    ]]
+                        'title'  => 'Bad Request',
+                        'detail' => "Invalid type '{$type}'. Available types: " . implode(', ', array_keys($types)),
+                    ]],
                 ];
                 $this->json($error)->send(400);
             }
         }
 
         $searchOptions = [
-            'type' => $type,
-            'page' => $page,
-            'per_page' => $per_page,
-            'show_public_only' => !$this->thisRequestHasApiAccess,
+            'type'             => $type,
+            'page'             => $page,
+            'per_page'         => $per_page,
+            'show_public_only' => ! $this->thisRequestHasApiAccess,
         ];
 
         if ($sort_by) {
@@ -805,30 +937,30 @@ class API {
 
         $filters = [];
         foreach ($_GET as $key => $value) {
-            if (!in_array($key, ['q', 'type', 'page', 'per_page', 'sort_by', 'facet_by']) && !empty($value)) {
+            if (! in_array($key, ['q', 'type', 'page', 'per_page', 'sort_by', 'facet_by']) && ! empty($value)) {
                 $filters[$key] = $value;
             }
         }
-        
-        if (!empty($filters)) {
+
+        if (! empty($filters)) {
             $searchOptions['filters'] = $filters;
         }
 
         $searchResults = $this->core->searchObjects($query, $searchOptions);
 
         $documents = [];
-        $i = 0;
-        
-        if (!empty($searchResults['objects'])) {
+        $i         = 0;
+
+        if (! empty($searchResults['objects'])) {
             foreach ($searchResults['objects'] as $object) {
                 $document = new ResourceDocument($object['type'], $object['id']);
                 $document->add('modules', $object);
                 $document->add('slug', $object['slug'] ?? '');
-                
+
                 if (isset($searchResults['highlights']) && isset($searchResults['highlights'][$object['id']])) {
                     $document->add('search_highlights', $searchResults['highlights'][$object['id']]);
                 }
-                
+
                 $documents[] = $document;
             }
         }
@@ -836,15 +968,15 @@ class API {
         $document = CollectionDocument::fromResources(...$documents);
 
         $searchMeta = [
-            'total_found' => $searchResults['total_found'] ?? 0,
+            'total_found'    => $searchResults['total_found'] ?? 0,
             'search_time_ms' => $searchResults['search_time_ms'] ?? 0,
-            'search_source' => $searchResults['source'] ?? 'unknown',
-            'query' => $query,
-            'page' => $page,
-            'per_page' => $per_page,
+            'search_source'  => $searchResults['source'] ?? 'unknown',
+            'query'          => $query,
+            'page'           => $page,
+            'per_page'       => $per_page,
         ];
 
-        if (!empty($searchResults['facet_counts'])) {
+        if (! empty($searchResults['facet_counts'])) {
             $searchMeta['facet_counts'] = $searchResults['facet_counts'];
         }
 
@@ -869,18 +1001,18 @@ class API {
 
             if ($activeBlueprintId) {
                 // Update the existing active blueprint_record
-                $existingRecord = $this->core->getObject($activeBlueprintId);
+                $existingRecord              = $this->core->getObject($activeBlueprintId);
                 $existingRecord['blueprint'] = $json;
                 $this->core->pushObject($existingRecord);
                 $dbSaved = true;
             } else {
                 // No active blueprint_record exists — create one
-                $title = $modules['webapp']['name'] ?? 'Blueprint';
+                $title     = $modules['webapp']['name'] ?? 'Blueprint';
                 $newRecord = [
-                    'type'      => 'blueprint_record',
-                    'title'     => $title,
-                    'active'    => true,
-                    'blueprint' => $json,
+                    'type'            => 'blueprint_record',
+                    'title'           => $title,
+                    'active'          => true,
+                    'blueprint'       => $json,
                     'content_privacy' => 'private',
                 ];
                 $this->core->pushObject($newRecord);
@@ -891,9 +1023,9 @@ class API {
         }
 
         // ── Fallback: write to folder if DB save failed ───────────────────
-        if (!$dbSaved) {
+        if (! $dbSaved) {
             $folder_path = 'uploads/types';
-            if (!is_dir($folder_path)) {
+            if (! is_dir($folder_path)) {
                 mkdir($folder_path, 0755, true);
             }
             $types_file_path = $folder_path . '/types-' . time() . '.json';
@@ -918,7 +1050,7 @@ class API {
              LIMIT 1"
         );
 
-        if (!empty($rows[0]['id'])) {
+        if (! empty($rows[0]['id'])) {
             return (int) $rows[0]['id'];
         }
 
@@ -931,26 +1063,28 @@ class API {
              LIMIT 1"
         );
 
-        if (!empty($rows[0]['id'])) {
+        if (! empty($rows[0]['id'])) {
             return (int) $rows[0]['id'];
         }
 
         return null;
     }
 
-    private function parseSizeToGB(string $sizeRaw): string {
-        $parts = preg_split('/\s+/', $sizeRaw, -1, PREG_SPLIT_NO_EMPTY)[0];
+    private function parseSizeToGB(string $sizeRaw): string
+    {
+        $parts   = preg_split('/\s+/', $sizeRaw, -1, PREG_SPLIT_NO_EMPTY)[0];
         $numeric = isset($parts[0]) ? trim($parts[0]) : '';
 
-        if (!is_numeric($numeric)) {
+        if (! is_numeric($numeric)) {
             error_log("Warning: Non-numeric size encountered: '{$sizeRaw}'");
             return '0.00';
         }
 
-        return number_format((float)$numeric / 1024 / 1024, 2, '.', '');
+        return number_format((float) $numeric / 1024 / 1024, 2, '.', '');
     }
 
-    public function getTypesObject() {
+    public function getTypesObject()
+    {
         global $_ENV;
 
         // ── 1. Load the blueprint from the active blueprint_record ───────
@@ -960,7 +1094,7 @@ class API {
 
             if ($activeBlueprintId) {
                 $bpRecord = $this->core->getObject($activeBlueprintId);
-                if (!empty($bpRecord['blueprint'])) {
+                if (! empty($bpRecord['blueprint'])) {
                     $decoded = json_decode($bpRecord['blueprint'], true);
                     if (json_last_error() === JSON_ERROR_NONE) {
                         $blueprint = $decoded;
@@ -976,9 +1110,9 @@ class API {
             $folder_path = 'uploads/types';
             if (is_dir($folder_path)) {
                 $files = glob($folder_path . '/types-*.json');
-                if (!empty($files)) {
+                if (! empty($files)) {
                     usort($files, fn($a, $b) => filemtime($b) - filemtime($a));
-                    $raw = file_get_contents($files[0]);
+                    $raw     = file_get_contents($files[0]);
                     $decoded = json_decode($raw, true);
                     if (json_last_error() === JSON_ERROR_NONE) {
                         $blueprint = $decoded;
@@ -999,10 +1133,19 @@ class API {
             FILTER_VALIDATE_BOOLEAN
         );
 
-        $includeParam = $_GET['include'] ?? '';
-        $includeTotalObjects = (strpos($includeParam, 'total_objects') !== false);
+        if (! $this->thisRequestHasApiAccess) {
+            $live   = $this->livePublicFormTypes();
+            $object = array_filter(
+                $object,
+                fn($value, $key) => $key === 'webapp' || (in_array($key, $live, true) && ! in_array($key, ['user', 'apikey_record', 'blueprint_record'], true)),
+                ARRAY_FILTER_USE_BOTH
+            );
+        }
 
-        if (!$cacheWebappTotalObjects && $includeTotalObjects) {
+        $includeParam        = is_string($_GET['include'] ?? null) ? $_GET['include'] : '';
+        $includeTotalObjects = $this->thisRequestHasApiAccess && (strpos($includeParam, 'total_objects') !== false);
+
+        if (! $cacheWebappTotalObjects && $includeTotalObjects) {
             // Live count — suitable for small-to-medium databases
             $typeCounts = $this->core->getTypeObjectsCounts(array_keys($object));
 
@@ -1010,8 +1153,8 @@ class API {
                 $object[$key]['total_objects'] = $typeCounts[$key] ?? 0;
             }
 
-            $sizeRaw = $this->core->executeShellCommand('du -s uploads');
-            $objectsCount = $this->sql->executeSQL("SELECT COUNT(*) AS `count` FROM `data`");
+            $sizeRaw                           = $this->core->executeShellCommand('du -s uploads');
+            $objectsCount                      = $this->sql->executeSQL("SELECT COUNT(*) AS `count` FROM `data`");
             $object['webapp']['size_in_gb']    = $this->parseSizeToGB($sizeRaw);
             $object['webapp']['total_objects'] = $objectsCount[0]['count'];
         } else if ($cacheWebappTotalObjects && $includeTotalObjects) {
@@ -1053,9 +1196,9 @@ class API {
             $activeBlueprintId = $this->findActiveBlueprintRecordId();
 
             if ($activeBlueprintId) {
-                $bpRecord = $this->core->getObject($activeBlueprintId);
+                $bpRecord          = $this->core->getObject($activeBlueprintId);
                 $existingBlueprint = [];
-                if (!empty($bpRecord['blueprint'])) {
+                if (! empty($bpRecord['blueprint'])) {
                     $existingBlueprint = json_decode($bpRecord['blueprint'], true) ?? [];
                 }
                 foreach ($object as $key => $value) {
@@ -1087,7 +1230,7 @@ class API {
      */
     public function json($data): Api
     {
-        $encodeOptions =  JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE|JSON_PARTIAL_OUTPUT_ON_ERROR;
+        $encodeOptions  = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR;
         $this->response = json_encode($data, $encodeOptions);
         return $this;
     }
@@ -1099,10 +1242,7 @@ class API {
     public function send(int $status_code = 200)
     {
         header('Content-Type: application/vnd.api+json');
-
-        $origin = $_SERVER['HTTP_ORIGIN'] ?? $_SERVER['HTTP_HOST'] ?? '*';
-        header("Access-Control-Allow-Origin: $origin");
-        header("Access-Control-Allow-Credentials: true");
+        $this->applyCorsHeaders();
 
         http_response_code($status_code);
 
@@ -1115,19 +1255,19 @@ class API {
      */
     public function method(?string $reqMethod = null)
     {
-        if (!$reqMethod) {
+        if (! $reqMethod) {
             return strtolower($_SERVER['REQUEST_METHOD']);
         }
 
         $serverMethod = strtolower($_SERVER['REQUEST_METHOD']);
-        $reqMethod = strtolower($reqMethod);
+        $reqMethod    = strtolower($reqMethod);
 
         return $serverMethod === $reqMethod;
     }
 
     public function isValidJsonRequest()
     {
-        $error = 0;
+        $error          = 0;
         $requestHeaders = $this->getRequestHeaders();
 
         if (is_array($requestHeaders['Content-Type']) && in_array('application/vnd.api+json', $requestHeaders['Content-Type'])) {
@@ -1156,7 +1296,7 @@ class API {
 
     public function exposeTribeApi(array $url_parts, array $all_types): void
     {
-        require __DIR__."/../API/v1/handler.php";
+        require __DIR__ . "/../API/v1/handler.php";
         return;
     }
 
@@ -1177,16 +1317,16 @@ class API {
         try {
             $transcriber = new \Tribe\Transcriber();
 
-            if (!$transcriber->isEnabled()) {
+            if (! $transcriber->isEnabled()) {
                 return $object;
             }
 
             $result = $transcriber->transcribe($object['url']);
 
             if ($result && (
-                !empty($result['transcription']['text'])
-                || !empty($result['transcription']['html'])
-                || !empty($result['transcription']['xml'])
+                ! empty($result['transcription']['text'])
+                || ! empty($result['transcription']['html'])
+                || ! empty($result['transcription']['xml'])
             )) {
                 $object['transcription'] = $result['transcription'];
                 $this->core->pushObject($object);
