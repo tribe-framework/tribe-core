@@ -1393,6 +1393,154 @@ use PHPMailer\PHPMailer\PHPMailer;
 // From: no-reply@YOUR_DOMAIN
 ```
 
+## Real-time Messaging (Centrifugo)
+
+Tribe runs Centrifugo v6 next to the API. Browsers connect to Centrifugo directly over WebSocket. Tribe issues connection tokens through `socket.php`, and server code publishes messages through Centrifugo's internal API. Centrifugo keeps only a short in-memory history, so data that must persist is still written through the Tribe API.
+
+### Ports
+
+| Container port | Serves | Host binding | Reachable from |
+|---|---|---|---|
+| 8000 | Browser connections at `/connection/websocket` | `BIND_ADDRESS:CENTRIFUGO_PORT` | The web, through vhost at `CENTRIFUGO_URL` |
+| 9000 | Server API at `/api` and the admin UI | `ADMIN_BIND_ADDRESS:CENTRIFUGO_ADMIN_PORT` | Containers on the Docker network, and admins through an SSH tunnel |
+
+Inside the Docker network, the server API is at `http://<PROJECT_NAME>_centrifugo:9000/api`.
+
+### Environment Variables
+
+| Variable | Purpose |
+|---|---|
+| `CENTRIFUGO_URL` | Public HTTPS URL for browser connections. vhost creates its nginx site and certificate. |
+| `CENTRIFUGO_PORT` | Host port for browser connections. |
+| `CENTRIFUGO_ADMIN_PORT` | Host port for the server API and the admin UI. |
+| `CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY` | Signs connection tokens. `socket.php` refuses to issue tokens while it is empty or starts with `changeme`. |
+| `CENTRIFUGO_HTTP_API_KEY` | Authenticates server API requests. |
+| `CENTRIFUGO_ADMIN_PASSWORD` | Admin UI password. |
+| `CENTRIFUGO_ADMIN_SECRET` | Signs admin UI sessions. |
+| `ALLOW_ALL_CONNECTIONS_DANGEROUSLY` | Development only. When `true`, browsers can connect from any origin and anyone can request a token. |
+
+### Channel Namespaces
+
+Channels are named `namespace:name`. The namespaces are defined in `config/centrifugo/config.json`:
+
+| Namespace | Example | Who can subscribe | Who can publish | Presence | History |
+|---|---|---|---|---|---|
+| `public` | `public:news` | Everyone, including anonymous visitors | Server API only | No | Last 10 messages for 5 minutes |
+| `room` | `room:design` | Users with a token | Subscribers of the channel | Subscribers | Last 10 messages for 5 minutes |
+| `user` | `user:#42` | Only the user whose ID is `42` | Server API only | No | Last 10 messages for 5 minutes |
+| `presence` | `presence:site` | Users with a token | Server API only | Subscribers | No |
+
+Browsers cannot subscribe to channels outside these namespaces. In `room` and `presence` channels, Centrifugo sends join and leave events to every subscriber. After editing `config.json`, run `docker compose restart centrifugo`.
+
+### Allowed Origins
+
+When the container starts, `config/centrifugo/entrypoint.sh` builds the allowed origins from `BARE_URL` (as `https://`), `TRIBE_API_URL`, `JUNCTION_URL`, `DIST_URL` and `DIST_PHP_URL`, and adds `www.` variants of the two dist URLs. It prints the final list to the container log. Browser connections from any other origin are rejected with HTTP 403. When `ALLOW_ALL_CONNECTIONS_DANGEROUSLY=true`, every origin is allowed.
+
+The origin check protects only against other websites, because browsers set the `Origin` header themselves. Other clients can send any `Origin` value, so tokens are what control them. After changing any of these URLs, restart Centrifugo.
+
+### Connection Tokens
+
+Anonymous visitors connect without a token and can use only `public` channels. Every other namespace needs a connection token from `socket.php`.
+
+`POST /socket.php` issues a token only to callers with full access:
+
+| Caller | Result |
+|---|---|
+| A logged-in Junction session, from Junction's own origin | Token |
+| `Authorization: Bearer <full API key>` | Token |
+| A read-only API key, or no credentials | `401` |
+
+The request body is optional:
+
+```json
+{ "user": "42" }
+```
+
+`user` becomes the token's `sub` claim, which Centrifugo uses as the user ID. For example, only a token with `sub` set to `42` can subscribe to `user:#42`. The value must be 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `_`, `.`, `@` and `-`, and numbers are accepted. Without `user`, the token is issued for the user `tribe`.
+
+The response contains the token and its expiry as a Unix timestamp:
+
+```json
+{ "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsImlhdCI6MTc5NTk0NDkyMCwiZXhwIjoxNzk1OTQ1ODIwfQ.hqMIZsBY5iRsKc3NT3vj0BZjVqIz8Jo-Rb1O14B_MHk", "expires_at": 1795945820 }
+```
+
+| Status | Reason |
+|---|---|
+| `400` | `user` is not a valid ID. |
+| `401` | The caller does not have full access. |
+| `405` | The request method is not `POST`. |
+| `500` | `CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY` is not configured. |
+
+Tokens expire after 15 minutes, and Centrifugo SDKs request a new token before expiry. Deleting an API key stops new tokens, but tokens that were already issued stay valid until they expire.
+
+A server requests a token for one of its users like this:
+
+```bash
+curl -X POST https://tribe.domain.tld/socket.php \
+  -H 'Authorization: Bearer YOUR_FULL_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"user": "42"}'
+```
+
+Anyone holding a full API key can request a token for any user ID. Keep full API keys on servers and never ship them in browser code. An app with its own users checks the login on its server, requests a token for that user, and passes only the token to the browser.
+
+Server-side requests send no `Origin` or `Referer` header, so Tribe rejects API keys with whitelisted domains for them. Use a full API key without whitelisted domains for server-side token requests.
+
+### Publishing from PHP
+
+Code running in a Tribe container publishes through the server API on port 9000:
+
+```php
+function centrifugoPublish(string $channel, array $data): bool
+{
+    $host = \Tribe\Auth::env('PROJECT_NAME', 'tribe') . '_centrifugo';
+    $curl = curl_init("http://$host:9000/api/publish");
+
+    curl_setopt_array($curl, [
+        CURLOPT_POST           => true,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT        => 3,
+        CURLOPT_HTTPHEADER     => [
+            'Content-Type: application/json',
+            'X-API-Key: ' . \Tribe\Auth::env('CENTRIFUGO_HTTP_API_KEY'),
+        ],
+        CURLOPT_POSTFIELDS     => json_encode(['channel' => $channel, 'data' => $data]),
+    ]);
+
+    $body   = curl_exec($curl);
+    $status = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+    curl_close($curl);
+
+    return $status === 200 && ! isset(json_decode((string) $body, true)['error']);
+}
+```
+
+The function returns `false` when Centrifugo is unreachable, the API key is wrong, or the channel's namespace does not exist.
+
+Publish after a write succeeds:
+
+```php
+$id = $core->pushObject($post);
+
+if ($id) {
+    centrifugoPublish('public:news', ['id' => $id]);
+}
+```
+
+To notify a single user, publish to that user's channel, such as `user:#42`. Everyone can read `public` channels. Publish IDs and event names there, and let clients load the object through the API with their own permissions.
+
+The server API also provides `broadcast`, `presence`, `history`, `unsubscribe` and `disconnect`. See the [Centrifugo server API documentation](https://centrifugal.dev/docs/server/server_api).
+
+### Admin UI
+
+The admin UI runs on the admin port, so open it through an SSH tunnel:
+
+```bash
+ssh -L 12009:127.0.0.1:12009 user@server
+```
+
+Then open `http://localhost:12009` and log in with `CENTRIFUGO_ADMIN_PASSWORD`.
+
 ## Environment Configuration
 
 ### Required Variables
