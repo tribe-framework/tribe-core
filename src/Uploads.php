@@ -684,7 +684,7 @@ class Uploads
 
             // Look for a folder matching the target name inside the zip, then
             // any 'dist' folder, then fall back to the extracted root.
-            $found = $this->findFolderByName($extract_tmp, $target) ?? $this->findFolderByName($extract_tmp, 'dist') ?? $extract_tmp;
+            $found = $this->findFolderByName($extract_tmp, $target) ?? ($target === 'dist' ? $this->findFolderByName($extract_tmp, 'dist') : null) ?? $this->unwrapSingleDirectory($extract_tmp);
 
             $this->copyDirectory($found, $dist_target);
             $this->deleteDirectory($extract_tmp);
@@ -696,6 +696,7 @@ class Uploads
             // $_POST['paths'] holds the relative paths within the folder.
             $files_arr = $files_server_arr['files'];
             $rel_paths = $post_server_arr['paths'] ?? [];
+            $common    = $this->commonLeadingComponent($rel_paths);
 
             // Normalise to a list of [tmp, rel_path] pairs
             $count = is_array($files_arr['tmp_name']) ? count($files_arr['tmp_name']) : 0;
@@ -716,7 +717,10 @@ class Uploads
                 $rel = $rel_paths[$i] ?? $files_arr['name'][$i];
 
                 // Strip a leading folder component that matches the target or 'dist'
-                $rel = $this->stripLeadingDistComponent($rel, $target);
+                $rel = ltrim(str_replace('\\', '/', $rel), '/');
+                if ($common !== null) {
+                    $rel = substr($rel, strlen($common) + 1);
+                }
 
                 // Sanitise each path segment (allow dots for extensions)
                 $segments = explode('/', $rel);
@@ -832,20 +836,39 @@ class Uploads
         return null;
     }
 
-    /**
-     * Strip a leading path component from $rel if it matches $target or 'dist'.
-     * e.g. "dist/assets/app.js" → "assets/app.js"
-     *      "dist-php/index.php" → "index.php"
-     */
-    private function stripLeadingDistComponent(string $rel, string $target): string
+    private function unwrapSingleDirectory(string $dir): string
     {
-        $rel = ltrim(str_replace('\\', '/', $rel), '/');
-        foreach ([$target, 'dist'] as $prefix) {
-            if (stripos($rel, $prefix . '/') === 0) {
-                return substr($rel, strlen($prefix) + 1);
+        while (true) {
+            $entries = array_values(array_filter(scandir($dir), function ($e) {
+                return $e !== '.' && $e !== '..' && $e !== '__MACOSX' && $e[0] !== '.';
+            }));
+            if (count($entries) !== 1 || ! is_dir($dir . '/' . $entries[0])) {
+                return $dir;
             }
+
+            $dir = $dir . '/' . $entries[0];
         }
-        return $rel;
+    }
+
+    private function commonLeadingComponent(array $paths): ?string
+    {
+        $common = null;
+        foreach ($paths as $p) {
+            $p   = ltrim(str_replace('\\', '/', $p), '/');
+            $pos = strpos($p, '/');
+            if ($pos === false) {
+                return null;
+            }
+
+            $first = substr($p, 0, $pos);
+            if ($common === null) {
+                $common = $first;
+            } elseif ($common !== $first) {
+                return null;
+            }
+
+        }
+        return $common;
     }
 
     private function copyDirectory(string $src, string $dst): void
