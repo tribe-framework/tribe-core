@@ -17,7 +17,7 @@ The /config/Dockerfile is the one pushed to docker using `docker push tribeframe
 1. Install via Composer
 
 ```bash
-composer require tribe-framework/tribe-core
+composer require tribe/core
 ```
 
 2. Configure environment variables in `.env`:
@@ -84,11 +84,9 @@ Tribe uses a unified `data` table with JSON-based content storage:
 
 ### Content Type Definition
 
-Content types are defined in JSON format and can be:
+Content types are defined in a `types.json` blueprint, stored in the database as a `blueprint_record` object. `getTypes()` uses the newest `blueprint_record` whose `active` field is `true`. Blueprints are created, edited and activated from Junction.
 
-- Stored locally: `/config/types.json`
-- Uploaded dynamically: `/uploads/types/*.json`
-- Loaded from remote: GitHub repository blueprints
+When no active `blueprint_record` exists, Tribe starts from the default `junction-init.json` blueprint in the [types.json repository](https://github.com/tribe-framework/types.json). Every blueprint is merged with `junction.json` from the same repository, which adds Junction's own types such as `apikey_record` and `blueprint_record`.
 
 ### Type Structure
 
