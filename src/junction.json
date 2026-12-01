@@ -1,0 +1,230 @@
+{
+  "file_record": {
+    "hidden": true,
+    "name": "uploaded file",
+    "slug": "file_record",
+    "plural": "uploaded files",
+    "description": "List of uploaded file records.",
+    "readonly": false,
+    "sendable": false,
+    "editable": true,
+    "modules": [
+      {
+        "input_slug": "title",
+        "input_primary": true,
+        "input_type": "text",
+        "var_type": "string",
+        "input_placeholder": "Title",
+        "input_unique": false,
+        "list_field": true,
+        "list_searchable": true,
+        "list_sortable": true
+      },
+      {
+        "input_slug": "strap",
+        "input_type": "textarea",
+        "var_type": "string",
+        "input_placeholder": "Short description",
+        "input_unique": false
+      },
+      {
+        "input_slug": "mime",
+        "input_type": "text",
+        "var_type": "string",
+        "input_placeholder": "MIME Type",
+        "input_unique": false,
+        "list_field": true,
+        "list_searchable": true,
+        "list_sortable": true
+      },
+      {
+        "input_slug": "url",
+        "input_type": "text",
+        "var_type": "string",
+        "input_placeholder": "URL",
+        "input_unique": false
+      }
+    ]
+  },
+  "blueprint_record": {
+    "hidden": true,
+    "name": "blueprint",
+    "slug": "blueprint_record",
+    "plural": "blueprints",
+    "description": "List of uploaded blueprint records.",
+    "readonly": false,
+    "sendable": false,
+    "editable": true,
+    "modules": [
+      {
+        "input_slug": "title",
+        "input_primary": true,
+        "input_type": "text",
+        "var_type": "string",
+        "input_placeholder": "Title",
+        "input_unique": false,
+        "list_field": true,
+        "list_searchable": true,
+        "list_sortable": true
+      },
+      {
+        "input_slug": "active",
+        "input_type": "checkbox",
+        "var_type": "bool",
+        "input_placeholder": "Active (use this blueprint)",
+        "list_field": true,
+        "list_search": false,
+        "list_sort": true
+      }
+    ]
+  },
+  "deleted_record": {
+    "hidden": true,
+    "name": "deleted file",
+    "slug": "deleted_record",
+    "plural": "trash",
+    "description": "List of deleted records.",
+    "readonly": true,
+    "sendable": false,
+    "editable": false,
+    "modules": [
+      {
+        "input_slug": "title",
+        "input_primary": true,
+        "input_type": "text",
+        "var_type": "string",
+        "input_placeholder": "Title",
+        "input_unique": false,
+        "list_field": true,
+        "list_searchable": true,
+        "list_sortable": true
+      },
+      {
+        "input_slug": "deleted_type",
+        "input_placeholder": "Type",
+        "input_type": "text",
+        "list_field": true,
+        "list_searchable": true,
+        "list_sortable": true
+      },
+      {
+        "input_slug": "deleted_slug",
+        "input_placeholder": "Slug",
+        "input_type": "text",
+        "list_field": true,
+        "list_searchable": true,
+        "list_sortable": true
+      }
+    ]
+  },
+  "apikey_record": {
+    "hidden": true,
+    "name": "API key",
+    "slug": "apikey_record",
+    "plural": "API keys",
+    "description": "List of API keys.",
+    "readonly": false,
+    "sendable": false,
+    "editable": true,
+    "modules": [
+      {
+        "input_slug": "title",
+        "input_primary": true,
+        "input_type": "text",
+        "var_type": "string",
+        "input_placeholder": "Remarks (eg. where is the API key being used)",
+        "input_unique": false,
+        "list_field": true,
+        "list_searchable": true,
+        "list_sortable": true
+      },
+      {
+        "input_slug": "apikey",
+        "input_placeholder": "Enter API key (UUID v4)",
+        "input_type": "uuid-v4",
+        "list_field": true,
+        "list_searchable": true,
+        "list_sortable": true
+      },
+      {
+        "input_slug": "devmode",
+        "input_type": "checkbox",
+        "var_type": "bool",
+        "input_placeholder": "Development mode (allow localhost queries)",
+        "list_field": true,
+        "list_search": false,
+        "list_sort": true
+      },
+      {
+        "input_slug": "whitelisted_domains",
+        "input_placeholder": "Whitelisted domains allowed in production (separate by new line), * wildcard allowed, without 'https://'",
+        "input_type": "textarea",
+        "list_field": true,
+        "list_searchable": true,
+        "list_sortable": true
+      },
+      {
+        "input_slug": "blueprint_record",
+        "linked_type": "blueprint_record",
+        "input_type": "select",
+        "var_type": "string",
+        "input_multiple": false,
+        "input_placeholder": "Select blueprint (advanced use only, for default settings leave it empty)"
+      },
+      {
+        "input_slug": "readonly",
+        "input_type": "checkbox",
+        "var_type": "bool",
+        "input_placeholder": "Read-only (do not allow create, update or delete)",
+        "list_field": true,
+        "list_search": false,
+        "list_sort": true
+      }
+    ]
+  },
+  "platform_record": {
+    "hidden": true,
+    "name": "platform",
+    "slug": "platform_record",
+    "plural": "platforms",
+    "description": "List of platforms.",
+    "readonly": false,
+    "sendable": false,
+    "editable": true,
+    "modules": [
+      {
+        "input_slug": "title",
+        "input_primary": true,
+        "input_type": "text",
+        "var_type": "string",
+        "input_placeholder": "Name of your platform",
+        "input_unique": false,
+        "list_field": true,
+        "list_searchable": true,
+        "list_sortable": true
+      },
+      {
+        "input_slug": "blueprint_record",
+        "linked_type": "blueprint_record",
+        "input_type": "select",
+        "var_type": "string",
+        "input_multiple": false,
+        "input_placeholder": "Select blueprint"
+      },
+      {
+        "input_slug": "visual_guide",
+        "input_type": "visual-guide",
+        "var_type": "json",
+        "input_placeholder": "Visual Guide",
+        "input_unique": false
+      },
+      {
+        "input_slug": "storylang_stack",
+        "input_type": "storylang-stack",
+        "var_type": "json",
+        "input_placeholder": "Storylang Stack",
+        "input_unique": false
+      }
+    ]
+  }
+}

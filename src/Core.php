@@ -135,6 +135,10 @@ class Core {
 		$sql->executeSQL("UPDATE `data` SET `content`='" . mysqli_real_escape_string($sql->databaseLink, json_encode(array_filter($post))) . "', `updated_on`='$updated_on' WHERE `id`='" . $post['id'] . "'");
 		$id = (int) $post['id'];
 
+		if ($posttype === 'blueprint_record' && !empty($post['active'])) {
+			$sql->executeSQL("UPDATE `data` SET `content` = JSON_REMOVE(`content`, '$.active') WHERE `content`->>'$.type' = 'blueprint_record' AND `id` != '$id' AND JSON_CONTAINS_PATH(`content`, 'one', '$.active')");
+		}
+
 		return $id;
 	}
 

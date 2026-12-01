@@ -991,7 +991,7 @@ class API
      */
     public function pushTypesObject($object)
     {
-        $modules = $object['data']['attributes']['modules'];
+        $modules = array_diff_key($object['data']['attributes']['modules'], array_flip($this->config->junctionTypeSlugs()));
         $json    = json_encode($modules, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 
         // ── Primary: save to the active blueprint_record ─────────────────
@@ -1087,47 +1087,9 @@ class API
     {
         global $_ENV;
 
-        // ── 1. Load the blueprint from the active blueprint_record ───────
-        $blueprint = null;
-        try {
-            $activeBlueprintId = $this->findActiveBlueprintRecordId();
-
-            if ($activeBlueprintId) {
-                $bpRecord = $this->core->getObject($activeBlueprintId);
-                if (! empty($bpRecord['blueprint'])) {
-                    $decoded = json_decode($bpRecord['blueprint'], true);
-                    if (json_last_error() === JSON_ERROR_NONE) {
-                        $blueprint = $decoded;
-                    }
-                }
-            }
-        } catch (\Throwable $e) {
-            error_log('[getTypesObject] blueprint_record load failed: ' . $e->getMessage());
-        }
-
-        // ── 2. Fall back to folder-based blueprint if DB had nothing ─────
-        if ($blueprint === null) {
-            $folder_path = 'uploads/types';
-            if (is_dir($folder_path)) {
-                $files = glob($folder_path . '/types-*.json');
-                if (! empty($files)) {
-                    usort($files, fn($a, $b) => filemtime($b) - filemtime($a));
-                    $raw     = file_get_contents($files[0]);
-                    $decoded = json_decode($raw, true);
-                    if (json_last_error() === JSON_ERROR_NONE) {
-                        $blueprint = $decoded;
-                    }
-                }
-            }
-        }
-
-        // ── 3. Base object comes from config; merge blueprint on top ─────
         $object = $this->config->getTypes();
-        if ($blueprint !== null) {
-            $object = array_replace_recursive($object, $blueprint);
-        }
 
-        // ── 4. Conditionally calculate per-type total_objects ─────────────
+        // ── Conditionally calculate per-type total_objects ─────────────
         $cacheWebappTotalObjects = filter_var(
             $_ENV['CACHE_WEBAPP_TOTAL_OBJECTS'] ?? false,
             FILTER_VALIDATE_BOOLEAN

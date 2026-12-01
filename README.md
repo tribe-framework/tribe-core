@@ -84,9 +84,11 @@ Tribe uses a unified `data` table with JSON-based content storage:
 
 ### Content Type Definition
 
-Content types are defined in a `types.json` blueprint, stored in the database as a `blueprint_record` object. `getTypes()` uses the newest `blueprint_record` whose `active` field is `true`. Blueprints are created, edited and activated from Junction.
+Content types are defined in a `types.json` blueprint, stored in the database as a `blueprint_record` object. `getTypes()` uses the `blueprint_record` whose `active` field is `true`. Only one `blueprint_record` is active at a time: saving a `blueprint_record` as active deactivates all others. Blueprints are created, pasted, edited and activated from Junction. The blueprint format is documented in the [types.json repository](https://github.com/tribe-framework/types.json).
 
-When no active `blueprint_record` exists, Tribe starts from the default `junction-init.json` blueprint in the [types.json repository](https://github.com/tribe-framework/types.json). Every blueprint is merged with `junction.json` from the same repository, which adds Junction's own types such as `apikey_record` and `blueprint_record`.
+When no active `blueprint_record` exists, Tribe starts with no tracks and uses the default `webapp` settings from `Config::defaultWebapp()`. Every blueprint is merged with `src/junction.json`, which is bundled with tribe-core and adds Junction's own types: `file_record`, `blueprint_record`, `deleted_record`, `apikey_record` and `platform_record`. Tribe makes no network calls to load types.
+
+Junction's own types are never stored inside a blueprint. They are stripped when a blueprint is saved and always come from the bundled `src/junction.json`.
 
 ### Type Structure
 

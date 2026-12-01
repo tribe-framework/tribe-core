@@ -3,6 +3,8 @@ namespace Tribe;
 
 class Config {
 
+	private static ?array $junctionTypes = null;
+
 	public function projectRoot()
 	{
 	    return $_SERVER['DOCUMENT_ROOT'];
@@ -188,12 +190,11 @@ class Config {
 	private function defaultWebapp(): array
 	{
 		return [
-			'name'                         => 'ember-tribe',
+			'name'                         => 'Junction',
 			'slug'                         => 'webapp',
-			'description'                  => 'An app built using Tribe Framework',
+			'description'                  => 'Build your vision.',
 			'format'                       => 'types.json',
 			'project_description'          => '',
-			'implementation_summary'       => '',
 			'version'                      => '1.0',
 			'block_read_access_without_apikey' => false,
 			'allow_type_change'            => false,
@@ -204,13 +205,38 @@ class Config {
 
 	/**
 	 * Guarantee that a types array always contains a fully-populated webapp key.
-	 * Stored values win over defaults; the junction.json merge can never remove
-	 * or replace webapp because we re-apply it after the merge.
+	 * Stored values win over defaults; the bundled junction.json never carries webapp.
 	 */
 	private function ensureWebapp(array $types): array
 	{
 		$existing = $types['webapp'] ?? [];
 		$types['webapp'] = array_merge($this->defaultWebapp(), $existing);
+		return $types;
+	}
+
+	public function junctionTypes(): array
+	{
+		if (self::$junctionTypes === null) {
+			$decoded = \json_decode((string) @\file_get_contents(__DIR__ . '/junction.json'), true);
+			self::$junctionTypes = is_array($decoded) ? $decoded : [];
+			unset(self::$junctionTypes['webapp']);
+		}
+		return self::$junctionTypes;
+	}
+
+	public function junctionTypeSlugs(): array
+	{
+		return array_keys($this->junctionTypes());
+	}
+
+	private function mergeJunctionTypes(array $types): array
+	{
+		foreach ($this->junctionTypes() as $slug => $definition) {
+			if (isset($types[$slug]['total_objects'])) {
+				$definition['total_objects'] = $types[$slug]['total_objects'];
+			}
+			$types[$slug] = $definition;
+		}
 		return $types;
 	}
 
@@ -226,19 +252,14 @@ class Config {
 			$types_json = \json_decode(\file_get_contents($json_path), true);
 		}
 		else {
-			$json_path = 'https://raw.githubusercontent.com/tribe-framework/types.json/master/blueprints/junction-init.json';
-			$types_json = \json_decode(\file_get_contents($json_path), true);
+			$types_json = ['webapp' => $this->defaultWebapp()];
 		}
 
-		$types_json_junction = \json_decode(\file_get_contents('https://raw.githubusercontent.com/tribe-framework/types.json/master/junction.json'), true);
-
-		if (!$types_json) {
+		if (!is_array($types_json)) {
 			die("<em><b>Error:</b> types</em> validation failed");
 		}
 
-		// Merge junction types first, then restore/guarantee webapp so that
-		// junction.json can never clobber the webapp key.
-		$types = array_merge($types_json, ($types_json_junction ?? []));
+		$types = $this->mergeJunctionTypes($types_json);
 		$types = $this->ensureWebapp($types);
 		
 		foreach ($types as $key => $type) {
