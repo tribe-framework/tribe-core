@@ -3,6 +3,9 @@ namespace Tribe;
 
 class Config {
 
+	private const JUNCTION_URL = 'https://raw.githubusercontent.com/tribe-framework/types.json/refs/heads/master/junction.json';
+	private const JUNCTION_CACHE_FILE = 'junction.github.json';
+
 	private static ?array $junctionTypes = null;
 
 	public function projectRoot()
@@ -217,11 +220,59 @@ class Config {
 	public function junctionTypes(): array
 	{
 		if (self::$junctionTypes === null) {
-			$decoded = \json_decode((string) @\file_get_contents(__DIR__ . '/junction.json'), true);
+			$cachedPath = __DIR__ . '/' . self::JUNCTION_CACHE_FILE;
+			$decoded = \json_decode((string) @\file_get_contents($cachedPath), true);
+
+			if (!is_array($decoded)) {
+				$decoded = $this->fetchJunctionFromGithub($cachedPath);
+			}
+
+			if (!is_array($decoded)) {
+				$decoded = \json_decode((string) @\file_get_contents(__DIR__ . '/junction.json'), true);
+			}
+
 			self::$junctionTypes = is_array($decoded) ? $decoded : [];
 			unset(self::$junctionTypes['webapp']);
 		}
 		return self::$junctionTypes;
+	}
+
+	private function fetchJunctionFromGithub(string $cachedPath): ?array
+	{
+		try {
+			$ch = curl_init(self::JUNCTION_URL);
+			curl_setopt_array($ch, [
+				CURLOPT_RETURNTRANSFER => true,
+				CURLOPT_FOLLOWLOCATION => true,
+				CURLOPT_CONNECTTIMEOUT => 3,
+				CURLOPT_TIMEOUT        => 5,
+			]);
+			$body = curl_exec($ch);
+			$httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+			curl_close($ch);
+
+			if ($body === false || $httpCode !== 200) {
+				error_log('[Config::fetchJunctionFromGithub] HTTP ' . $httpCode);
+				return null;
+			}
+
+			$decoded = \json_decode($body, true);
+			if (!is_array($decoded) || !$decoded) {
+				error_log('[Config::fetchJunctionFromGithub] Invalid JSON');
+				return null;
+			}
+
+			$tmpPath = $cachedPath . '.' . getmypid() . '.tmp';
+			if (@\file_put_contents($tmpPath, $body) === false || !@\rename($tmpPath, $cachedPath)) {
+				@\unlink($tmpPath);
+				error_log('[Config::fetchJunctionFromGithub] Could not write ' . $cachedPath);
+			}
+
+			return $decoded;
+		} catch (\Throwable $e) {
+			error_log('[Config::fetchJunctionFromGithub] ' . $e->getMessage());
+			return null;
+		}
 	}
 
 	public function junctionTypeSlugs(): array
