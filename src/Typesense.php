@@ -5,6 +5,9 @@ class Typesense {
     private string $host;
     private string $apiKey;
     private string $projectPrefix;
+    private ?array $knownTypes = null;
+
+    private const FIELD_LIST_PARAMS = ['query_by', 'facet_by', 'group_by', 'include_fields', 'highlight_fields', 'highlight_full_fields', 'sort_by'];
 
     public function __construct()
     {
@@ -106,7 +109,7 @@ class Typesense {
      */
     private function toDocument(array $object): array
     {
-        $doc = $object;
+        $doc = Privacy::redact($object, 'none');
 
         // Typesense requires `id` to be a string
         if (isset($doc['id'])) {
@@ -125,7 +128,7 @@ class Typesense {
      */
     public function upsert(array $object): void
     {
-        if (empty($object['type']) || empty($object['id'])) {
+        if (empty($object['type']) || empty($object['id']) || ! Privacy::canReadType((string) $object['type'], 'read')) {
             return;
         }
 
@@ -171,10 +174,16 @@ class Typesense {
      */
     public function search(string $type, string $q, array $options = []): array
     {
-        $collection = $this->collectionName($type);
+        $type = $this->typeFromCollection($type);
+
+        if (! $this->isSearchableType($type)) {
+            return $this->emptySearchResult($q, $type);
+        }
+
+        $collection = rawurlencode($this->collectionName($type));
 
         // Build query parameters
-        $queryParams = $this->buildSearchParams($q, $options, $type);
+        $queryParams = $this->enforcePrivacy($this->buildSearchParams($q, $options, $type), $type);
 
         $path = "/collections/{$collection}/documents/search?" . http_build_query($queryParams);
         $result = $this->request('GET', $path);
@@ -213,7 +222,7 @@ class Typesense {
             ];
 
             // Apply shared options
-            $params = $this->buildSearchParams($q, $options, $type);
+            $params = $this->enforcePrivacy($this->buildSearchParams($q, $options, $type), $type);
             unset($params['q']); // already set above
             $search = array_merge($search, $params);
 
@@ -240,30 +249,47 @@ class Typesense {
      */
     public function multiSearch(array $searches, array $commonParams = []): array
     {
-        // Prefix collection names with project prefix if not already
-        foreach ($searches as &$search) {
-            if (isset($search['collection']) && strpos($search['collection'], $this->projectPrefix) !== 0) {
-                $search['collection'] = $this->collectionName($search['collection']);
+        $allowed = [];
+        $types   = [];
+
+        foreach (array_values($searches) as $index => $search) {
+            $type = is_array($search) ? $this->typeFromCollection((string) ($search['collection'] ?? $search['type'] ?? '')) : '';
+
+            if (! $this->isSearchableType($type)) {
+                continue;
             }
-            // Also accept 'type' as alias for 'collection'
-            if (!isset($search['collection']) && isset($search['type'])) {
-                $search['collection'] = $this->collectionName($search['type']);
-                unset($search['type']);
-            }
-        }
-        unset($search);
 
-        $body = ['searches' => $searches];
-
-        // Common params go as query string
-        $queryString = !empty($commonParams) ? '?' . http_build_query($commonParams) : '';
-        $result = $this->request('POST', '/multi_search' . $queryString, $body);
-
-        if ($result === null) {
-            return ['results' => []];
+            unset($search['type']);
+            $search['collection'] = $this->collectionName($type);
+            $allowed[$index]      = $this->enforcePrivacy($search, $type);
+            $types[$index]        = $type;
         }
 
-        return $result;
+        $commonParams = $this->enforcePrivacy(array_diff_key($commonParams, ['collection' => true]), null);
+
+        if (Privacy::accessLevel() !== 'full') {
+            unset($commonParams['filter_by']);
+        }
+
+        $results = [];
+
+        if ($allowed) {
+            $queryString = !empty($commonParams) ? '?' . http_build_query($commonParams) : '';
+            $result      = $this->request('POST', '/multi_search' . $queryString, ['searches' => array_values($allowed)]);
+            $returned    = array_values($result['results'] ?? []);
+
+            foreach (array_keys($allowed) as $position => $index) {
+                $results[$index] = $this->sanitizeRawResult($returned[$position] ?? [], $types[$index]);
+            }
+        }
+
+        foreach (array_keys(array_values($searches)) as $index) {
+            $results[$index] = $results[$index] ?? ['found' => 0, 'hits' => [], 'facet_counts' => []];
+        }
+
+        ksort($results);
+
+        return ['results' => array_values($results)];
     }
 
     /**
@@ -283,7 +309,17 @@ class Typesense {
         foreach ($all as $col) {
             // Only return collections belonging to this project
             if (isset($col['name']) && strpos($col['name'], $this->projectPrefix) === 0) {
-                $type = str_replace($this->projectPrefix, '', $col['name']);
+                $type = substr($col['name'], strlen($this->projectPrefix));
+
+                if (! $this->isSearchableType($type)) {
+                    continue;
+                }
+
+                if (Privacy::accessLevel() === 'none') {
+                    $projectCollections[] = ['name' => $col['name'], 'type' => $type];
+                    continue;
+                }
+
                 $projectCollections[] = [
                     'name'           => $col['name'],
                     'type'           => $type,
@@ -298,6 +334,156 @@ class Typesense {
     }
 
     // ─── Private Search Helpers ──────────────────────────────────────────
+
+    private function typeFromCollection(string $name): string
+    {
+        $name = trim($name);
+        return strpos($name, $this->projectPrefix) === 0 ? substr($name, strlen($this->projectPrefix)) : $name;
+    }
+
+    private function isSearchableType(?string $type): bool
+    {
+        if ($type === null || $type === '' || $type === 'webapp' || ! Privacy::canReadType($type)) {
+            return false;
+        }
+
+        if ($this->knownTypes === null) {
+            try {
+                $this->knownTypes = array_map('strval', array_keys((new Config)->getTypes() ?: []));
+            } catch (\Throwable $e) {
+                error_log('[Typesense] type lookup failed: ' . $e->getMessage());
+                $this->knownTypes = [];
+            }
+        }
+
+        return in_array($type, $this->knownTypes, true);
+    }
+
+    private function filterIsBalanced(string $filter): bool
+    {
+        $depth    = 0;
+        $inQuotes = false;
+
+        foreach (str_split($filter) as $char) {
+            if ($char === '`') {
+                $inQuotes = ! $inQuotes;
+            } else if (! $inQuotes && $char === '(') {
+                $depth++;
+            } else if (! $inQuotes && $char === ')' && --$depth < 0) {
+                return false;
+            }
+        }
+
+        return $depth === 0 && ! $inQuotes;
+    }
+
+    private function filterTouchesSecretField(string $filter, ?string $type): bool
+    {
+        foreach (array_merge(Privacy::SECRET_FIELDS, Privacy::secretFieldsOf($type)) as $field) {
+            if (preg_match('/(^|[^A-Za-z0-9_.])' . preg_quote($field, '/') . '(\.[A-Za-z0-9_.]*)?\s*:/', $filter)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function enforcePrivacy(array $params, ?string $type): array
+    {
+        $level = Privacy::accessLevel();
+
+        if ($level === 'full') {
+            return $params;
+        }
+
+        foreach (self::FIELD_LIST_PARAMS as $param) {
+            if (! isset($params[$param]) || ! is_scalar($params[$param])) {
+                unset($params[$param]);
+                continue;
+            }
+
+            $fields = array_filter(array_map('trim', explode(',', (string) $params[$param])), fn($f) => $f !== '' && ! Privacy::isSecretField(preg_split('/[\s:(]/', $f)[0], $type));
+
+            if ($fields) {
+                $params[$param] = implode(',', $fields);
+            } else {
+                unset($params[$param]);
+            }
+        }
+
+        $filter = is_scalar($params['filter_by'] ?? null) ? trim((string) $params['filter_by']) : '';
+
+        if ($filter !== '' && (! $this->filterIsBalanced($filter) || $this->filterTouchesSecretField($filter, $type))) {
+            $filter = $level === 'none' ? 'id:=__none__' : '';
+        }
+
+        if ($level === 'none') {
+            $params['filter_by']           = ($filter !== '' ? '(' . $filter . ') && ' : '') . 'content_privacy:=public';
+            $params['filter_curated_hits'] = 'true';
+            unset($params['pinned_hits'], $params['hidden_hits'], $params['enable_overrides']);
+        } else if ($filter !== '') {
+            $params['filter_by'] = $filter;
+        } else {
+            unset($params['filter_by']);
+        }
+
+        return $params;
+    }
+
+    private function sanitizeHits(array $hits, ?string $type): array
+    {
+        $clean = [];
+
+        foreach ($hits as $hit) {
+            $doc     = is_array($hit['document'] ?? null) ? $hit['document'] : [];
+            $docType = isset($doc['type']) ? (string) $doc['type'] : $type;
+
+            if (! Privacy::canRead(array_merge($doc, ['type' => $docType]))) {
+                continue;
+            }
+
+            $hit['document'] = Privacy::redact($doc);
+
+            if (is_array($hit['highlights'] ?? null)) {
+                $hit['highlights'] = array_values(array_filter($hit['highlights'], fn($hl) => ! Privacy::isSecretField((string) ($hl['field'] ?? ''), $docType)));
+            }
+
+            if (is_array($hit['highlight'] ?? null)) {
+                foreach (array_keys($hit['highlight']) as $field) {
+                    if (Privacy::isSecretField((string) $field, $docType)) {
+                        unset($hit['highlight'][$field]);
+                    }
+                }
+            }
+
+            $clean[] = $hit;
+        }
+
+        return $clean;
+    }
+
+    private function sanitizeRawResult(array $raw, ?string $type): array
+    {
+        if (Privacy::accessLevel() === 'full') {
+            return $raw;
+        }
+
+        if (is_array($raw['hits'] ?? null)) {
+            $raw['hits'] = $this->sanitizeHits($raw['hits'], $type);
+        }
+
+        if (is_array($raw['grouped_hits'] ?? null)) {
+            foreach ($raw['grouped_hits'] as $i => $group) {
+                $raw['grouped_hits'][$i]['hits'] = $this->sanitizeHits(is_array($group['hits'] ?? null) ? $group['hits'] : [], $type);
+            }
+        }
+
+        if (is_array($raw['facet_counts'] ?? null)) {
+            $raw['facet_counts'] = array_values(array_filter($raw['facet_counts'], fn($facet) => ! Privacy::isSecretField((string) ($facet['field_name'] ?? ''), $type)));
+        }
+
+        return $raw;
+    }
 
     /**
      * Build the Typesense query parameter array from options.
@@ -408,6 +594,8 @@ class Typesense {
     private function formatSearchResult(array $raw, string $q, ?string $type): array
     {
         $hits = [];
+        $raw = $this->sanitizeRawResult($raw, $type);
+
         foreach ($raw['hits'] ?? [] as $hit) {
             $doc = $hit['document'] ?? [];
             $highlights = $this->extractHighlights($hit);
@@ -463,6 +651,7 @@ class Typesense {
         foreach ($results as $i => $result) {
             $colName = $collections[$i]['name'] ?? 'unknown';
             $colType = $collections[$i]['type'] ?? str_replace($this->projectPrefix, '', $colName);
+            $result  = $this->sanitizeRawResult(is_array($result) ? $result : [], $colType);
 
             $found = $result['found'] ?? 0;
             $totalFound += $found;

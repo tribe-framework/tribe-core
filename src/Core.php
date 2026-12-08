@@ -21,6 +21,39 @@ class Core {
         }
 	}
 
+	private const COMPARISON_OPERATORS = ['LIKE', 'NOT LIKE', '=', '!=', '<>', '<', '>', '<=', '>=', 'REGEXP', 'NOT REGEXP', 'RLIKE'];
+	private const CONJUNCTIONS = ['AND', 'OR'];
+
+	private function esc(MySQL $sql, $value): string
+	{
+		return mysqli_real_escape_string($sql->databaseLink, is_scalar($value) ? (string) $value : '');
+	}
+
+	private function jsonPath($key): ?string
+	{
+		$key = is_scalar($key) ? trim((string) $key) : '';
+
+		if (!preg_match('/^[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-]+)*$/', $key)) {
+			return null;
+		}
+
+		return '$."' . implode('"."', explode('.', $key)) . '"';
+	}
+
+	private function idList($ids): array
+	{
+		$ids = is_array($ids) ? $ids : explode(',', is_scalar($ids) ? (string) $ids : '');
+		$ids = array_map(fn($v) => is_scalar($v) && preg_match('/^\s*\d+\s*$/', (string) $v) ? (int) $v : 0, $ids);
+
+		return array_values(array_unique(array_filter($ids, fn($v) => $v > 0)));
+	}
+
+	private function pickKeyword($value, array $allowed, string $default): string
+	{
+		$value = is_scalar($value) ? strtoupper(trim(preg_replace('/\s+/', ' ', (string) $value))) : '';
+		return in_array($value, $allowed, true) ? $value : $default;
+	}
+
 	public function getUniqueUserID()
 	{
 		$sql = new MySQL();
@@ -110,9 +143,9 @@ class Core {
 
 		//Title uniqueness if title_unique is set, function stops and returns 0 if a conflict is found
 		if ($title_unique ?? false) {
-			$q = $sql->executeSQL("SELECT `id` FROM `data` WHERE `type`='" . $post['type'] . "' && `slug`='" . $post['slug'] . "' ORDER BY `id` DESC LIMIT 0,1");
+			$q = $sql->executeSQL("SELECT `id` FROM `data` WHERE `type`='" . $this->esc($sql, $post['type']) . "' && `slug`='" . $this->esc($sql, $post['slug']) . "' ORDER BY `id` DESC LIMIT 0,1");
 
-			if (is_array($q) && $q[0]['id'] && $post['id'] != $q[0]['id']) {
+			if (is_array($q) && $q[0]['id'] && ($post['id'] ?? null) != $q[0]['id']) {
 				return 0;
 			}
 		}
@@ -132,7 +165,7 @@ class Core {
 		// Add updated_on timestamp
 		$post['updated_on'] = $updated_on;
 
-		$sql->executeSQL("UPDATE `data` SET `content`='" . mysqli_real_escape_string($sql->databaseLink, json_encode(array_filter($post))) . "', `updated_on`='$updated_on' WHERE `id`='" . $post['id'] . "'");
+		$sql->executeSQL("UPDATE `data` SET `content`='" . mysqli_real_escape_string($sql->databaseLink, json_encode(array_filter($post))) . "', `updated_on`='$updated_on' WHERE `id`='" . (int) $post['id'] . "'");
 		$id = (int) $post['id'];
 
 		if ($posttype === 'blueprint_record' && !empty($post['active'])) {
@@ -219,8 +252,8 @@ class Core {
 			// Title uniqueness check (must remain individual – relies on DB state)
 			if ($title_unique ?? false) {
 				$q = $sql->executeSQL(
-					"SELECT `id` FROM `data` WHERE `type`='" . $post['type'] .
-					"' && `slug`='" . $post['slug'] . "' ORDER BY `id` DESC LIMIT 0,1"
+					"SELECT `id` FROM `data` WHERE `type`='" . $this->esc($sql, $post['type']) .
+					"' && `slug`='" . $this->esc($sql, $post['slug']) . "' ORDER BY `id` DESC LIMIT 0,1"
 				);
 				if (is_array($q) && ($q[0]['id'] ?? false) && ($post['id'] ?? null) != $q[0]['id']) {
 					// Conflict – push 0 as the ID for this index (mirrors pushObject returning 0)
@@ -326,15 +359,18 @@ class Core {
 	{
 		$sql = new MySQL();
 
-		if (!($id && $meta_key)) {
+		$id = (int) $id;
+		$path = $this->jsonPath($meta_key);
+
+		if (!($id && $path)) {
 			return 0;
 		}
 
 		if (!trim($meta_value)) { // to delete a key, when left empty
-			$q = $sql->executeSQL("UPDATE data SET content = JSON_REMOVE(content, '$.$meta_key') WHERE id='$id'");
+			$q = $sql->executeSQL("UPDATE data SET content = JSON_REMOVE(content, '$path') WHERE id='$id'");
 		} else {
 			$meta_value = $sql->databaseLink->real_escape_string($meta_value);
-			$q = $sql->executeSQL("UPDATE data SET content = JSON_SET(content, '$.$meta_key', '$meta_value') WHERE id='$id'");
+			$q = $sql->executeSQL("UPDATE data SET content = JSON_SET(content, '$path', '$meta_value') WHERE id='$id'");
 		}
 
 		return 1;
@@ -343,7 +379,7 @@ class Core {
 	public function getAttribute($identifier, $meta_key)
 	{
 		$attr = $this->getAttributes($identifier, $meta_key);
-		return $attr[$meta_key];
+		return $attr[trim($meta_key)] ?? null;
 	}
 
 	public function getAttributes($identifier, $meta_keys)
@@ -351,26 +387,33 @@ class Core {
 		$sql = new MySQL();
 
 		$meta_keys = explode(',', $meta_keys);
+		$qry = [];
 
 		foreach ($meta_keys as $meta_key) {
 			$meta_key = trim($meta_key);
 
 			if ( $meta_key != 'content' && in_array($meta_key, $sql->schema) ) {
 				$qry[] = "`" . $meta_key . "`";
-			} else {
-				$qry[] = "`content`->>'$." . $meta_key . "' AS `" . $meta_key . "`";
+			} else if ($path = $this->jsonPath($meta_key)) {
+				$qry[] = "`content`->>'" . $path . "' AS `" . $meta_key . "`";
 			}
+		}
+
+		if (!$qry) {
+			return [];
 		}
 
 		$qry = implode(', ', $qry);
 
 		if (is_numeric($identifier)) {
-			$q = $sql->executeSQL("SELECT " . $qry . " FROM `data` WHERE `id`='$identifier' LIMIT 0,1");
+			$q = $sql->executeSQL("SELECT " . $qry . " FROM `data` WHERE `id`='" . (int) $identifier . "' LIMIT 0,1");
+		} else if (is_array($identifier)) {
+			$q = $sql->executeSQL("SELECT $qry FROM data WHERE slug='" . $this->esc($sql, $identifier['slug'] ?? '') . "' && type='" . $this->esc($sql, $identifier['type'] ?? '') . "' LIMIT 0,1");
 		} else {
-			$q = $sql->executeSQL("SELECT $qry FROM data WHERE slug='{$identifier['slug']}' && type='{$identifier['type']}' LIMIT 0,1");
+			return [];
 		}
 
-		return $q[0];
+		return $q[0] ?? [];
 	}
 
 	public function getObject($identifier, $object_structure=array())
@@ -380,18 +423,18 @@ class Core {
 		//IF KEY IS NUMBERIC, IT MEANS SINGLE ID
 		if (is_numeric($identifier)) {
 			$q = $sql->executeSQL("SELECT * from data
-                where id = '{$identifier}'
+                where id = '" . (int) $identifier . "'
                 order by id desc
                 limit 0,1
             ");
 		}
 
 		//IF ARRAY HAS SINGLE type and slug
-		else if ($identifier['type'] && $identifier['slug']) {
+		else if (is_array($identifier) && ($identifier['type'] ?? false) && ($identifier['slug'] ?? false)) {
 			$q = $sql->executeSQL("SELECT * from data
                 where
-                    slug = '{$identifier['slug']}' and
-                    type = '{$identifier['type']}'
+                    slug = '" . $this->esc($sql, $identifier['slug']) . "' and
+                    type = '" . $this->esc($sql, $identifier['type']) . "'
                 order by id desc
                 limit 0,1
             ");
@@ -409,27 +452,39 @@ class Core {
 		$sql = new MySQL();
 
 		//IF CSV, COMMA SEPARATED IDS
-		if (is_string($identifier)) {
+		if (is_string($identifier) || is_int($identifier)) {
+			$ids = $this->idList($identifier);
+
+			if (!$ids) {
+				return 0;
+			}
+
 			$q = $sql->executeSQL("SELECT * from data
-                where id IN (".$identifier.")
+                where id IN (".implode(',', $ids).")
                 order by id desc
-                limit 0,".count(explode(',', $identifier))
+                limit 0,".count($ids)
             );
 		}
 
 		//IF KEY IS ARRAY AS IN get_ids
 		else if ($identifier[0]['id'] ?? false) {
+			$ids = $this->idList(array_column($identifier, 'id'));
+
+			if (!$ids) {
+				return 0;
+			}
+
 			$q = $sql->executeSQL("SELECT * from data
-                where id IN (".implode( ",", array_column($identifier, 'id') ).")
+                where id IN (".implode(',', $ids).")
                 order by id desc
-                limit 0,".count($identifier)
+                limit 0,".count($ids)
             );
 		}
 
 		//IF ARRAY HAS type and slugs
 		else if (($identifier['type'] ?? false) && ($identifier['slugs'][0] ?? false)) {
 			foreach ($identifier['slugs'] as $idn) {
-				$_where[] = "(`type`='".$identifier['type']."' AND `slug`='".$idn."')";
+				$_where[] = "(`type`='".$this->esc($sql, $identifier['type'])."' AND `slug`='".$this->esc($sql, $idn)."')";
 			}
 
 			$q = $sql->executeSQL("SELECT * from data
@@ -443,9 +498,9 @@ class Core {
 		else if (($identifier[0]['type'] ?? false) && ($identifier[0]['slug'] ?? false)) {
 			foreach ($identifier as $idn) {
 				if ($idn['slug'] ?? null) {
-					$_where[] = "(`type`='{$idn['type']}' AND `slug`='{$idn['slug']}')";
+					$_where[] = "(`type`='" . $this->esc($sql, $idn['type'] ?? '') . "' AND `slug`='" . $this->esc($sql, $idn['slug']) . "')";
 				} else {
-					$_where[] = "(`type`='{$idn['type']}')";
+					$_where[] = "(`type`='" . $this->esc($sql, $idn['type'] ?? '') . "')";
 				}
 			}
 
@@ -465,7 +520,7 @@ class Core {
 
 	public function getTypeObjectsCount($type) {
 		$sql = new MySQL();
-		$q = $sql->executeSQL("SELECT COUNT(`id`) AS `total` FROM `data` WHERE `type`='$type'");
+		$q = $sql->executeSQL("SELECT COUNT(`id`) AS `total` FROM `data` WHERE `type`='" . $this->esc($sql, $type) . "'");
 		return (int) $q[0]['total'];
 	}
 
@@ -743,16 +798,24 @@ class Core {
 	{
 		$sql = new MySQL();
 
+		$sortExpression = function ($field, $order) use ($sql) {
+			$order = $this->pickKeyword($order, ['ASC', 'DESC'], 'ASC');
+
+			if (is_scalar($field) && $field != 'content' && in_array($field, $sql->schema, true)) {
+				return "`" . $field . "` " . $order;
+			}
+
+			$path = $this->jsonPath($field);
+			return $path ? "`content`->>'" . $path . "' " . $order : null;
+		};
+
 		if (is_array($sort_field)) {
-			$k = 0;
 			$priorities = [];
-			foreach ($sort_field as $val) {
-				if ($val != 'content' && in_array($val, $sql->schema) ) {
-					$priorities[] = "`" . $val . "` " . $sort_order[$k];
-				} else {
-					$priorities[] = "`content`->>'$." . $val . "' " . $sort_order[$k];
+			foreach (array_values($sort_field) as $k => $val) {
+				$expression = $sortExpression($val, is_array($sort_order) ? ($sort_order[$k] ?? 'ASC') : $sort_order);
+				if ($expression) {
+					$priorities[] = $expression;
 				}
-				$k++;
 			}
 			$priorities[] = "`id` DESC";
 			$priority = implode(', ', $priorities);
@@ -761,46 +824,50 @@ class Core {
 			$priority = "RAND()";
 		}
 		else {
-			if ($sort_field != 'content' && in_array($sort_field, $sql->schema) ) {
-				$priority = "`" . $sort_field . "` " . $sort_order;
+			$expression = $sortExpression($sort_field, $sort_order);
+
+			if ($expression && in_array($sort_field, $sql->schema, true)) {
+				$priority = $expression;
 			} else {
-				$priority = "`content`->>'$." . $sort_field . "' " . $sort_order . ", `id` DESC";
+				$priority = ($expression ? $expression . ", " : "") . "`id` DESC";
 			}
 		}
 
+		$between_different_module_phrases = $this->pickKeyword($between_different_module_phrases, self::CONJUNCTIONS, 'AND');
+
+		$phrase = function ($key, $value, $operator) use ($sql, $show_partial_search_results, $show_case_sensitive_search_results) {
+			$path = $this->jsonPath($key);
+
+			if ($path === null) {
+				return '1=0';
+			}
+
+			$value = $show_case_sensitive_search_results ? (string) $value : strtolower((string) $value);
+			$wildcard = $show_partial_search_results ? '%' : '';
+			$column = $show_case_sensitive_search_results ? "`content`->>'" . $path . "'" : "LOWER(`content`->>'" . $path . "')";
+
+			return $column . " " . $operator . " '" . $wildcard . $this->esc($sql, $value) . $wildcard . "'";
+		};
+
 		$query_phrases = array();
 		$i = 0;
-		if (!is_array($comparison_within_module_phrase)) {
-			$comparison_within_module_phrase_arr = array_fill(0, count($search_arr), $comparison_within_module_phrase);
-		} else {
-			$comparison_within_module_phrase_arr = $comparison_within_module_phrase;
-		}
-
-		if (!is_array($inbetween_same_module_phrases)) {
-			$inbetween_same_module_phrases_arr = array_fill(0, count($search_arr), $inbetween_same_module_phrases);
-		} else {
-			$inbetween_same_module_phrases_arr = $inbetween_same_module_phrases;
-		}
 
 		foreach ($search_arr as $key => $value) {
+			$operator = $this->pickKeyword(is_array($comparison_within_module_phrase) ? ($comparison_within_module_phrase[$i] ?? 'LIKE') : $comparison_within_module_phrase, self::COMPARISON_OPERATORS, 'LIKE');
+			$joiner = $this->pickKeyword(is_array($inbetween_same_module_phrases) ? ($inbetween_same_module_phrases[$i] ?? 'OR') : $inbetween_same_module_phrases, self::CONJUNCTIONS, 'OR');
+
 			if (is_array($value)) {
 				$query_phrases_temp = array();
 				foreach ($value as $kv => $vv) {
-					if ($kv != 'type' && trim($vv) != "" && trim($vv) !== false) {
-						if ($show_case_sensitive_search_results)
-							$query_phrases_temp[] = "`content`->>'$." . $key . "' " . $comparison_within_module_phrase_arr[$i] . " " . (trim($vv) ? "'" . ($show_partial_search_results?"%":"") . $vv . ($show_partial_search_results?"%":"") . "'" : "");
-						else
-							$query_phrases_temp[] = "LOWER(`content`->>'$." . $key . "') " . $comparison_within_module_phrase_arr[$i] . " " . (trim($vv) ? "'" . ($show_partial_search_results?"%":"") . strtolower($vv) . ($show_partial_search_results?"%":"") . "'" : "");
+					if ($kv !== 'type' && is_scalar($vv) && trim((string) $vv) != "") {
+						$query_phrases_temp[] = $phrase($key, $vv, $operator);
 					}
 				}
-				$query_phrases[] = '('.join(' ' . $inbetween_same_module_phrases_arr[$i] . ' ', $query_phrases_temp).')';
-			} else {
-				if ($key != 'type' && trim($value) != "" && trim($value) !== false) {
-					if ($show_case_sensitive_search_results)
-						$query_phrases[] = "`content`->>'$." . $key . "' " . $comparison_within_module_phrase_arr[$i] . " " . (trim($value) ? "'" . ($show_partial_search_results?"%":"") . $value . ($show_partial_search_results?"%":"") . "'" : "");
-					else
-						$query_phrases[] = "LOWER(`content`->>'$." . $key . "') " . $comparison_within_module_phrase_arr[$i] . " " . (trim($value) ? "'" . ($show_partial_search_results?"%":"") . strtolower($value) . ($show_partial_search_results?"%":"") . "'" : "");
+				if ($query_phrases_temp) {
+					$query_phrases[] = '('.join(' ' . $joiner . ' ', $query_phrases_temp).')';
 				}
+			} else if ($key !== 'type' && is_scalar($value) && trim((string) $value) != "") {
+				$query_phrases[] = $phrase($key, $value, $operator);
 			}
 
 			$i++;
@@ -808,36 +875,45 @@ class Core {
 
 		$joint_modules_and_filters = trim(join(' ' . $between_different_module_phrases . ' ', $query_phrases));
 
-		if (count($range) >= 1) {
-			$range_statement_qrys = [];
-			foreach ($range as $key => $value) {
-				if ($value['from'] ?? false)
-					$range_statement_qrys[] = "LOWER(`content`->>'$." . $key . "') >= '" . $value['from'] . "'";
-				if ($value['to'] ?? false)
-					$range_statement_qrys[] = "LOWER(`content`->>'$." . $key . "') <= '" . $value['to'] . "'";
+		$range_statement_qrys = [];
+		foreach ($range as $key => $value) {
+			$path = $this->jsonPath($key);
+
+			if ($path === null || !is_array($value)) {
+				continue;
 			}
 
-			$range_statement = implode(' AND ', $range_statement_qrys );
+			if ($value['from'] ?? false)
+				$range_statement_qrys[] = "LOWER(`content`->>'" . $path . "') >= '" . $this->esc($sql, $value['from']) . "'";
+			if ($value['to'] ?? false)
+				$range_statement_qrys[] = "LOWER(`content`->>'" . $path . "') <= '" . $this->esc($sql, $value['to']) . "'";
+		}
 
-			$joint_modules_and_filters .= ' '.$between_different_module_phrases.' ( '.$range_statement.' ) ';
+		if ($range_statement_qrys) {
+			$range_statement = implode(' AND ', $range_statement_qrys);
+			$joint_modules_and_filters = ($joint_modules_and_filters !== '' ? $joint_modules_and_filters . ' ' . $between_different_module_phrases . ' ' : '') . '( ' . $range_statement . ' )';
 		}
 
 		return array(
-			'search_arr'=>$search_arr,
+			'search_arr'=>array_merge($search_arr, ['type' => $this->esc($sql, $search_arr['type'] ?? '')]),
 			'show_public_objects_only'=>$show_public_objects_only,
-			'ignore_ids'=>$ignore_ids,
+			'ignore_ids'=>$this->idList($ignore_ids),
 			'joint_modules_and_filters'=>$joint_modules_and_filters,
 			'priority'=>$priority,
-			'limit'=>$limit,
+			'limit'=>preg_match('/^\s*\d+\s*(,\s*\d+\s*)?$/', $limit) ? $limit : '',
 			'debug_show_sql_statement'=>$debug_show_sql_statement,
 		);
 	}
 
+	private function getIDsBaseCondition($search_arr, $show_public_objects_only) {
+		return ($show_public_objects_only !== false ? "`content_privacy`='public' AND " : "") . "`type`='" . $search_arr['type'] . "'";
+	}
+
 	private function getIDsResultsQuery($search_arr, $show_public_objects_only, $ignore_ids, $joint_modules_and_filters, $priority, $limit, $debug_show_sql_statement) {
 		$qry = "SELECT `id` FROM `data` WHERE " . 
-			($search_arr['type']!='user' ? ($show_public_objects_only !==  false ? "`content_privacy`='public' AND `type`='".$search_arr['type']."'" : "`type`='".$search_arr['type']."'"):"`type`='".$search_arr['type']."'") . 
-			($joint_modules_and_filters ? ' AND '.$joint_modules_and_filters : "") . 
-			(($ignore_ids != [] && count($ignore_ids) > 0) ? " AND `id` NOT IN ('".implode("', '", $ignore_ids)."')" : "") . 
+			$this->getIDsBaseCondition($search_arr, $show_public_objects_only) . 
+			($joint_modules_and_filters !== '' ? ' AND ('.$joint_modules_and_filters.')' : "") . 
+			($ignore_ids ? " AND `id` NOT IN (".implode(", ", $ignore_ids).")" : "") . 
 			" ORDER BY " . $priority . 
 			($limit ? " LIMIT " . $limit : "");
 
@@ -851,10 +927,9 @@ class Core {
 
 	private function getIDsTotalCountQuery($search_arr, $show_public_objects_only, $ignore_ids, $joint_modules_and_filters, $priority) {
 		$qry = "SELECT COUNT(`id`) AS `count` FROM `data` WHERE " . 
-			($search_arr['type']!='user' ? ($show_public_objects_only !==  false ? "`content_privacy`='public' AND `type`='".$search_arr['type']."'" : "`type`='".$search_arr['type']."'"):"`type`='".$search_arr['type']."'") . 
-			(($ignore_ids != [] && count($ignore_ids) > 0) ? " AND `id` NOT IN ('".implode("', '", $ignore_ids)."')" : "") . 
-			($joint_modules_and_filters ? ' AND '.$joint_modules_and_filters : "") . 
-			" ORDER BY " . $priority;
+			$this->getIDsBaseCondition($search_arr, $show_public_objects_only) . 
+			($ignore_ids ? " AND `id` NOT IN (".implode(", ", $ignore_ids).")" : "") . 
+			($joint_modules_and_filters !== '' ? ' AND ('.$joint_modules_and_filters.')' : "");
 
 		return $qry;
 	}

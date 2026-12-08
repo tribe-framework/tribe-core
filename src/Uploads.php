@@ -256,16 +256,16 @@ class Uploads
 
         $search_q = '^(?=.*' . implode(')(?=.*', $strings) . ')';
 
-        $files = explode(PHP_EOL, shell_exec('grep -PRil "' . $search_q . '" /uploads/'));
+        $files = explode(PHP_EOL, shell_exec('grep -PRil ' . escapeshellarg($search_q) . ' /uploads/ --exclude-dir=mysql'));
 
         if ($deep_search) {
-            $files = array_merge($files, explode(PHP_EOL, shell_exec('timeout 7 pdfgrep -PRil "' . $search_q . '" /uploads/')));
+            $files = array_merge($files, explode(PHP_EOL, shell_exec('timeout 7 pdfgrep -PRil ' . escapeshellarg($search_q) . ' /uploads/')));
         }
 
-        $filenames = explode(PHP_EOL, shell_exec("find /uploads -not -path '*/[@.]*' -type f"));
+        $filenames = explode(PHP_EOL, shell_exec("find /uploads -not -path '*/[@.]*' -not -path '/uploads/mysql/*' -type f"));
 
         foreach ($strings as $string) {
-            $filenames_op = array_merge($filenames_op, preg_grep("/" . $search_q . "/i", $filenames));
+            $filenames_op = array_merge($filenames_op, preg_grep("/" . str_replace('/', '\\/', $search_q) . "/i", $filenames) ?: []);
         }
 
         foreach ($filenames_op as $file) {
