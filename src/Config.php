@@ -7,6 +7,7 @@ class Config {
 	private const JUNCTION_CACHE_FILE = 'junction.github.json';
 
 	private static ?array $junctionTypes = null;
+	private static array $junctionDocs = [];
 
 	public function projectRoot()
 	{
@@ -232,6 +233,10 @@ class Config {
 			}
 
 			self::$junctionTypes = is_array($decoded) ? $decoded : [];
+			$docsSource = is_array(self::$junctionTypes['webapp']['docs'] ?? null)
+				? self::$junctionTypes
+				: \json_decode((string) @\file_get_contents(__DIR__ . '/junction.json'), true);
+			self::$junctionDocs = is_array($docsSource['webapp']['docs'] ?? null) ? array_values($docsSource['webapp']['docs']) : [];
 			unset(self::$junctionTypes['webapp']);
 		}
 		return self::$junctionTypes;
@@ -275,6 +280,28 @@ class Config {
 		}
 	}
 
+	public function junctionDocs(): array
+	{
+		$this->junctionTypes();
+		return array_map(fn($doc) => array_merge($doc, ['locked' => true]), self::$junctionDocs);
+	}
+
+	public function stripJunctionDocs(array $types): array
+	{
+		if (isset($types['webapp']['docs'])) {
+			$docs = is_array($types['webapp']['docs']) ? $types['webapp']['docs'] : [];
+			$types['webapp']['docs'] = array_values(array_filter($docs, fn($doc) => is_array($doc) && empty($doc['locked'])));
+		}
+		return $types;
+	}
+
+	private function mergeJunctionDocs(array $types): array
+	{
+		$types = $this->stripJunctionDocs($types);
+		$types['webapp']['docs'] = array_merge($this->junctionDocs(), $types['webapp']['docs'] ?? []);
+		return $types;
+	}
+
 	public function junctionTypeSlugs(): array
 	{
 		return array_keys($this->junctionTypes());
@@ -312,7 +339,8 @@ class Config {
 
 		$types = $this->mergeJunctionTypes($types_json);
 		$types = $this->ensureWebapp($types);
-		
+		$types = $this->mergeJunctionDocs($types);
+
 		foreach ($types as $key => $type) {
 			$type_slug = $type['slug'] ?? ($key ?? 'undefined');
 

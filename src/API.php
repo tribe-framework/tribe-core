@@ -1022,6 +1022,7 @@ class API
     public function pushTypesObject($object)
     {
         $modules = array_diff_key($object['data']['attributes']['modules'], array_flip($this->config->junctionTypeSlugs()));
+        $modules = $this->config->stripJunctionDocs($modules);
         $json    = json_encode($modules, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 
         // ── Primary: save to the active blueprint_record ─────────────────

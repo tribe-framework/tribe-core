@@ -226,5 +226,25 @@
         "input_unique": false
       }
     ]
+  },
+  "webapp": {
+    "docs": [
+      {
+        "title": "types.json (CMS)",
+        "url": "https://raw.githubusercontent.com/tribe-framework/types.json/refs/heads/master/README.md"
+      },
+      {
+        "title": "ember-tribe (frontend)",
+        "url": "https://raw.githubusercontent.com/tribe-framework/ember-tribe/refs/heads/master/README.md"
+      },
+      {
+        "title": "tribe-core (backend)",
+        "url": "https://raw.githubusercontent.com/tribe-framework/tribe-core/refs/heads/master/README.md"
+      },
+      {
+        "title": "tribe (devops)",
+        "url": "https://raw.githubusercontent.com/tribe-framework/tribe/refs/heads/master/README.md"
+      }
+    ]
   }
 }
