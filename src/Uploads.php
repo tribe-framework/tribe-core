@@ -996,6 +996,13 @@ class Uploads
             $detected_mime = 'application/json';
         }
 
+        // Markdown files are plain text, so finfo guesses from their content:
+        // text/plain, text/x-c (code blocks), text/x-php, application/x-empty, etc.
+        if (in_array($ext, ['md', 'markdown'], true)
+            && (str_starts_with($detected_mime, 'text/') || in_array($detected_mime, ['application/x-empty', 'inode/x-empty'], true))) {
+            $detected_mime = 'text/markdown';
+        }
+
         if (! isset($this->allowed_mime_types[$detected_mime])) {
             return false;
         }
