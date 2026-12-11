@@ -11,9 +11,21 @@ class Typesense {
 
     public function __construct()
     {
-        $this->host = 'http://' . ($_ENV['PROJECT_NAME'] ?? 'tribe') . '_typesense:8108';
+        $this->host = $this->resolveHost();
         $this->apiKey = $_ENV['TYPESENSE_API_KEY'] ?? 'xyz';
         $this->projectPrefix = ($_ENV['PROJECT_NAME'] ?? 'tribe') . '_';
+    }
+
+    private function resolveHost(): string
+    {
+        $host = trim(Auth::env('TYPESENSE_HOST'));
+
+        if ($host === '') {
+            $owner = trim(Auth::env('LOOM_PROJECT_NAME'));
+            $host  = ($owner !== '' ? $owner : Auth::env('PROJECT_NAME', 'tribe')) . '_typesense:8108';
+        }
+
+        return preg_match('#^https?://#i', $host) ? rtrim($host, '/') : 'http://' . rtrim($host, '/');
     }
 
     /**
@@ -30,7 +42,7 @@ class Typesense {
      *
      * @return array|null Decoded JSON response, or null on failure
      */
-    private function request(string $method, string $path, ?array $body = null): ?array
+    private function request(string $method, string $path, array|string|null $body = null, int $timeout = 5): ?array
     {
         $url = $this->host . $path;
 
@@ -39,14 +51,16 @@ class Typesense {
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CUSTOMREQUEST  => $method,
             CURLOPT_HTTPHEADER     => [
-                'Content-Type: application/json',
+                'Content-Type: ' . (is_string($body) ? 'text/plain' : 'application/json'),
                 'X-TYPESENSE-API-KEY: ' . $this->apiKey,
             ],
-            CURLOPT_TIMEOUT        => 5,
+            CURLOPT_TIMEOUT        => $timeout,
             CURLOPT_CONNECTTIMEOUT => 3,
         ];
 
-        if ($body !== null) {
+        if (is_string($body)) {
+            $opts[CURLOPT_POSTFIELDS] = $body;
+        } else if ($body !== null) {
             $opts[CURLOPT_POSTFIELDS] = json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         }
 
@@ -67,6 +81,11 @@ class Typesense {
         if ($httpCode >= 400) {
             $msg = $decoded['message'] ?? $response;
             error_log("[Typesense] HTTP {$httpCode} on {$method} {$path}: {$msg}");
+            return null;
+        }
+
+        if (! is_array($decoded) && is_string($response) && $response !== '') {
+            return ['_raw' => $response];
         }
 
         return $decoded;
@@ -116,6 +135,8 @@ class Typesense {
             $doc['id'] = (string) $doc['id'];
         }
 
+        $doc = array_map(fn($v) => is_string($v) && $v !== strip_tags($v) ? trim(html_entity_decode(strip_tags($v), ENT_QUOTES | ENT_HTML5, 'UTF-8')) : $v, $doc);
+
         // Remove null values — Typesense rejects them
         return array_filter($doc, fn($v) => $v !== null);
     }
@@ -137,7 +158,34 @@ class Typesense {
         $collection = $this->collectionName($object['type']);
         $doc = $this->toDocument($object);
 
-        $this->request('POST', "/collections/{$collection}/documents?action=upsert", $doc);
+        $this->request('POST', "/collections/{$collection}/documents?action=upsert&dirty_values=coerce_or_drop", $doc);
+    }
+
+    public function import(string $type, array $objects): int
+    {
+        if ($type === '' || ! Privacy::canReadType($type, 'read')) {
+            return 0;
+        }
+
+        $lines = [];
+
+        foreach ($objects as $object) {
+            if (is_array($object) && ($object['type'] ?? null) === $type && ! empty($object['id'])) {
+                $lines[] = json_encode($this->toDocument($object), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+            }
+        }
+
+        if (! $lines) {
+            return 0;
+        }
+
+        $this->ensureCollection($type);
+
+        $collection = $this->collectionName($type);
+        $result     = $this->request('POST', "/collections/{$collection}/documents/import?action=upsert&dirty_values=coerce_or_drop", implode("\n", $lines), 60);
+        $report     = isset($result['_raw']) ? explode("\n", $result['_raw']) : [json_encode($result)];
+
+        return count(array_filter($report, fn($line) => (json_decode($line, true)['success'] ?? false) === true));
     }
 
     /**
@@ -189,7 +237,7 @@ class Typesense {
         $result = $this->request('GET', $path);
 
         if ($result === null) {
-            return $this->emptySearchResult($q, $type);
+            return ['success' => false] + $this->emptySearchResult($q, $type);
         }
 
         // Normalize the response with metadata
@@ -209,7 +257,7 @@ class Typesense {
         $collections = $this->listCollections();
 
         if (empty($collections)) {
-            return $this->emptySearchResult($q, null);
+            return ['success' => false] + $this->emptySearchResult($q, null);
         }
 
         // Build individual searches for each collection
@@ -233,7 +281,7 @@ class Typesense {
         $result = $this->request('POST', '/multi_search', $body);
 
         if ($result === null || !isset($result['results'])) {
-            return $this->emptySearchResult($q, null);
+            return ['success' => false] + $this->emptySearchResult($q, null);
         }
 
         return $this->mergeMultiSearchResults($result['results'], $q, $collections);

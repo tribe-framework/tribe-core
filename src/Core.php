@@ -700,21 +700,34 @@ class Core {
 		$sort_field = $options['sort_field'] ?? 'id';
 		$sort_order = $options['sort_order'] ?? 'DESC';
 		
-		$search_array = ['type' => $type];
-		
-		// Simple full-text search across common fields
-		if (!empty(trim($query))) {
-			$search_array['search_terms'] = explode(' ', trim($query));
+		$sql = new MySQL();
+		$where = [];
+
+		if ($type) {
+			$where[] = "`type` = '" . $this->esc($sql, $type) . "'";
 		}
-		
-		$ids = $this->getIDs($search_array, $limit, $sort_field, $sort_order, 
-			$options['show_public_objects_only'] ?? true, [], true);
-			
+
+		if ($options['show_public_objects_only'] ?? true) {
+			$where[] = "`content_privacy` = 'public'";
+		}
+
+		foreach (array_filter(preg_split('/\s+/', mb_strtolower(trim((string) $query)))) as $term) {
+			$where[] = "LOWER(`content`) LIKE '%" . $this->esc($sql, addcslashes($term, '%_\\')) . "%'";
+		}
+
+		$where = $where ? implode(' AND ', $where) : '1=1';
+		$range = array_map('intval', array_pad(explode(',', (string) $limit), 2, 25));
+		$order = $sort_field === 'id' ? '`id`' : "`content`->>'" . $this->jsonPath($sort_field) . "'";
+		$ids = $this->jsonPath($sort_field) === null ? [] : $sql->executeSQL("SELECT `id` FROM `data` WHERE {$where} ORDER BY {$order} " . (strtoupper($sort_order) === 'ASC' ? 'ASC' : 'DESC') . " LIMIT " . max(0, $range[0]) . ", " . max(1, $range[1]));
+
 		if ($ids) {
-			$objects = $this->getObjects($ids);
-			$totalCount = $this->getIDsTotalCount($search_array, $limit, $sort_field, $sort_order, 
-				$options['show_public_objects_only'] ?? true, [], true);
-				
+			$byId = [];
+			foreach ($this->getObjects($ids) ?: [] as $object) {
+				$byId[(int) ($object['id'] ?? 0)] = $object;
+			}
+			$objects = array_values(array_filter(array_map(fn($row) => $byId[(int) $row['id']] ?? null, $ids)));
+			$totalCount = (int) ($sql->executeSQL("SELECT COUNT(*) AS `total` FROM `data` WHERE {$where}")[0]['total'] ?? 0);
+
 			return [
 				'objects' => $objects,
 				'total_found' => $totalCount,

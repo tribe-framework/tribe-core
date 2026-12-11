@@ -898,6 +898,57 @@ class API
         }
     }
 
+    private function typesenseSearch(string $query, ?string $type, int $page, int $per_page, bool $publicOnly): ?array
+    {
+        $passThrough = ['query_by', 'filter_by', 'sort_by', 'facet_by', 'prefix', 'infix', 'num_typos', 'highlight_fields'];
+        $options     = array_filter(array_intersect_key($_GET, array_flip($passThrough)), fn($v) => is_scalar($v) && trim((string) $v) !== '');
+
+        $options['page']     = $page;
+        $options['per_page'] = $per_page;
+
+        if ($publicOnly) {
+            $options['filter_by'] = (isset($options['filter_by']) ? '(' . $options['filter_by'] . ') && ' : '') . 'content_privacy:=public';
+        }
+
+        try {
+            $result = $type ? $this->typesense->search($type, $query, $options) : $this->typesense->searchAllCollections($query, $options);
+        } catch (\Throwable $e) {
+            error_log('[Typesense] search error: ' . $e->getMessage());
+            return null;
+        }
+
+        if (($result['success'] ?? false) !== true) {
+            return null;
+        }
+
+        $ids        = [];
+        $highlights = [];
+
+        foreach ($result['hits'] ?? [] as $hit) {
+            $id = (int) ($hit['document']['id'] ?? 0);
+
+            if ($id > 0) {
+                $ids[]           = $id;
+                $highlights[$id] = array_filter(array_map(fn($h) => $h['snippet'] ?? null, $hit['highlights'] ?? []));
+            }
+        }
+
+        $byId = [];
+
+        foreach (($ids ? $this->core->getObjects(implode(',', $ids)) : []) ?: [] as $object) {
+            $byId[(int) ($object['id'] ?? 0)] = $object;
+        }
+
+        return [
+            'objects'        => array_values(array_filter(array_map(fn($id) => $byId[$id] ?? null, $ids))),
+            'total_found'    => $result['found'] ?? 0,
+            'search_time_ms' => $result['search_time_ms'] ?? 0,
+            'facet_counts'   => $result['facet_counts'] ?? [],
+            'highlights'     => $highlights,
+            'source'         => 'typesense',
+        ];
+    }
+
     /**
      * Handle search endpoint /api/v1.1/search
      */
@@ -950,7 +1001,8 @@ class API
             'type'             => $type,
             'page'             => $page,
             'per_page'         => $per_page,
-            'show_public_objects_only' => ! $this->thisRequestHasApiAccess,
+            'limit'            => (($page - 1) * $per_page) . ', ' . $per_page,
+            'show_public_objects_only' => ! ($this->accessLevel === 'full' && ($_GET['show_public_objects_only'] ?? null) === 'false'),
         ];
 
         if ($sort_by) {
@@ -972,7 +1024,8 @@ class API
             $searchOptions['filters'] = $filters;
         }
 
-        $searchResults = $this->core->searchObjects($query, $searchOptions);
+        $searchResults = $this->typesenseSearch($query, $type, $page, $per_page, $searchOptions['show_public_objects_only'])
+            ?? $this->core->searchObjects($query, $searchOptions);
 
         $documents = [];
         $i         = 0;
