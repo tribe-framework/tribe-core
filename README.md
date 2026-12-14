@@ -1395,7 +1395,7 @@ use PHPMailer\PHPMailer\PHPMailer;
 
 ## Real-time Messaging (Centrifugo)
 
-Tribe runs Centrifugo v6 next to the API. Browsers connect to Centrifugo directly over WebSocket. Tribe issues connection tokens through `socket.php`, and server code publishes messages through Centrifugo's internal API. Centrifugo keeps only a short in-memory history, so data that must persist is still written through the Tribe API.
+Tribe can run Centrifugo v6 next to the API. It is optional and switched off by default, and runs only while the project's `docker-compose.yml` includes `config/centrifugo/docker-compose.centrifugo.yml`, and `socket.php` answers `503` while it is off. Browsers connect to Centrifugo directly over WebSocket. Tribe issues connection tokens through `socket.php`, and server code publishes messages through Centrifugo's internal API. Centrifugo keeps only a short in-memory history, so data that must persist is still written through the Tribe API.
 
 ### Ports
 
@@ -1470,6 +1470,7 @@ The response contains the token and its expiry as a Unix timestamp:
 | `401` | The caller does not have full access. |
 | `405` | The request method is not `POST`. |
 | `500` | `CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY` is not configured. |
+| `503` | Centrifugo is switched off: `docker-compose.yml` does not include `config/centrifugo/docker-compose.centrifugo.yml`. |
 
 Tokens expire after 15 minutes, and Centrifugo SDKs request a new token before expiry. Deleting an API key stops new tokens, but tokens that were already issued stay valid until they expire.
 
