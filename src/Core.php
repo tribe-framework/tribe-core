@@ -121,7 +121,7 @@ class Core
         foreach ($types[$posttype]['modules'] as $module) {
 
             //change var_type if available, before saving to database
-            if ($module['var_type'] ?? false) {
+            if (($module['var_type'] ?? false) && array_key_exists($module['input_slug'], $post)) {
                 $slug = $module['input_slug'];
                 if ($module['var_type'] == 'int') {
                     $post[$slug] = (int) $post[$slug];
@@ -229,7 +229,7 @@ class Core
             // Variable type casting from module definitions
             if (isset($types[$posttype]['modules'])) {
                 foreach ($types[$posttype]['modules'] as $module) {
-                    if ($module['var_type'] ?? false) {
+                    if (($module['var_type'] ?? false) && array_key_exists($module['input_slug'], $post)) {
                         $slug = $module['input_slug'];
                         if ($module['var_type'] == 'int') {
                             $post[$slug] = (int) ($post[$slug] ?? 0);
