@@ -684,9 +684,8 @@ class Uploads
             $zip->extractTo($extract_tmp);
             $zip->close();
 
-            // Look for a folder matching the target name inside the zip, then
-            // any 'dist' folder, then fall back to the extracted root.
-            $found = $this->findFolderByName($extract_tmp, $target) ?? ($target === 'dist' ? $this->findFolderByName($extract_tmp, 'dist') : null) ?? $this->unwrapSingleDirectory($extract_tmp);
+            $root  = $this->unwrapSingleDirectory($extract_tmp);
+            $found = is_file($root . '/index.php') ? $root : $this->findFolderByName($extract_tmp, $target) ?? ($target === 'dist' ? $this->findFolderByName($extract_tmp, 'dist') : null) ?? $root;
 
             $this->copyDirectory($found, $dist_target);
             $this->deleteDirectory($extract_tmp);
